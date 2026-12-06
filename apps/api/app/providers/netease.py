@@ -26,9 +26,23 @@ from app.providers.types import (
     ProviderPlaylist,
     ProviderTrack,
 )
-from app.services.connection_state import netease_qr_code_to_state
 
 logger = logging.getLogger(__name__)
+
+
+NETEASE_QR_CODE_STATES: dict[int, ConnectionStatus] = {
+    800: ConnectionStatus.EXPIRED,
+    801: ConnectionStatus.WAITING_SCAN,
+    802: ConnectionStatus.WAITING_CONFIRM,
+    803: ConnectionStatus.CONNECTED,
+}
+
+
+def netease_qr_code_to_state(code: int) -> ConnectionStatus:
+    try:
+        return NETEASE_QR_CODE_STATES[code]
+    except KeyError as exc:
+        raise ValueError("Unknown NetEase QR status code") from exc
 
 
 def is_retryable_status(status_code: int) -> bool:
@@ -40,6 +54,28 @@ def normalize_artwork_url(value: object) -> str | None:
         return None
     url = str(value)
     return f"https://{url[7:]}" if url.startswith("http://") else url
+
+
+def _require_collection_success(result: dict[str, object]) -> None:
+    # Collection snapshots can remove local memberships. An upstream failure
+    # must never be interpreted as an authoritative empty collection.
+    code = str(result.get("code"))
+    if code in {"301", "401"}:
+        raise ProviderAuthenticationExpired("Provider session expired.")
+    if code != "200":
+        raise ProviderTemporarilyUnavailable("Provider collection is temporarily unavailable.")
+
+
+def _collection_records(value: object) -> list[dict[str, object]]:
+    if not isinstance(value, list) or any(
+        not isinstance(item, dict)
+        or not isinstance(item.get("id"), str | int)
+        or isinstance(item.get("id"), bool)
+        or not str(item["id"]).strip()
+        for item in value
+    ):
+        raise ProviderTemporarilyUnavailable("Provider collection returned an invalid response.")
+    return value
 
 
 class NetEaseProvider:
@@ -111,6 +147,14 @@ class NetEaseProvider:
             raise ProviderAuthenticationExpired("Provider session is unavailable.")
         return {"session_cookie": self.session_cookie, **values}
 
+    async def get_lyrics(self, provider_id: str) -> dict[str, object]:
+        result = await self._post(
+            "lyrics", "/v1/song/lyrics", self._authenticated_payload(id=provider_id)
+        )
+        if str(result.get("code", 200)) != "200":
+            raise ProviderTemporarilyUnavailable("Lyrics are temporarily unavailable.")
+        return result
+
     async def create_auth_challenge(self) -> AuthChallenge:
         public_id = str(uuid4())
         result = await self._post("qr_create", "/v1/qr/create", {"challenge_id": public_id})
@@ -158,7 +202,18 @@ class NetEaseProvider:
                 uid=profile["provider_user_id"], limit=self.playlist_page_size, offset=offset
             ),
         )
-        raw_items = result.get("playlist") or []
+        _require_collection_success(result)
+        raw_items = _collection_records(result.get("playlist"))
+        more = result.get("more")
+        if not isinstance(more, bool) or (more and not raw_items):
+            raise ProviderTemporarilyUnavailable("Playlist pagination is incomplete.")
+        if any(
+            item.get("creator") is not None and not isinstance(item["creator"], dict)
+            or item.get("trackCount") is not None
+            and (type(item["trackCount"]) is not int or item["trackCount"] < 0)
+            for item in raw_items
+        ):
+            raise ProviderTemporarilyUnavailable("Playlist metadata is invalid.")
         items = [
             ProviderPlaylist(
                 provider_id=str(item["id"]),
@@ -177,9 +232,8 @@ class NetEaseProvider:
                 },
             )
             for item in raw_items
-            if isinstance(item, dict) and item.get("id") is not None
         ]
-        next_cursor = str(offset + len(items)) if result.get("more") and items else None
+        next_cursor = str(offset + len(raw_items)) if more else None
         return Page(items=items, next_cursor=next_cursor)
 
     async def list_collected_albums(self, cursor: str | None = None) -> Page[ProviderAlbum]:
@@ -190,17 +244,10 @@ class NetEaseProvider:
             "/v1/albums/collected",
             self._authenticated_payload(limit=limit, offset=offset),
         )
-        if result.get("code") == 301:
-            raise ProviderAuthenticationExpired("Provider session expired.")
-        if result.get("code") not in (None, 200):
-            raise ProviderTemporarilyUnavailable("Collected albums are temporarily unavailable.")
-        raw_items = result.get("data")
-        if not isinstance(raw_items, list):
-            raise ProviderTemporarilyUnavailable("Collected albums returned an invalid response.")
+        _require_collection_success(result)
+        raw_items = _collection_records(result.get("data"))
         items: list[ProviderAlbum] = []
         for raw in raw_items:
-            if not isinstance(raw, dict) or raw.get("id") is None:
-                continue
             raw_artists = raw.get("artists") or []
             if not raw_artists and isinstance(raw.get("artist"), dict):
                 raw_artists = [raw["artist"]]
@@ -227,11 +274,15 @@ class NetEaseProvider:
         next_offset = offset + len(raw_items)
         if isinstance(has_more, bool):
             more = has_more
-        elif isinstance(total, int):
+        elif type(total) is int and total >= 0:
             more = next_offset < total
         else:
-            more = len(raw_items) >= limit
-        return Page(items=items, next_cursor=str(next_offset) if more and raw_items else None)
+            raise ProviderTemporarilyUnavailable("Collected album pagination is incomplete.")
+        if total is not None and (type(total) is not int or total < 0):
+            raise ProviderTemporarilyUnavailable("Collected album count is invalid.")
+        if more and not raw_items:
+            raise ProviderTemporarilyUnavailable("Collected album pagination did not advance.")
+        return Page(items=items, next_cursor=str(next_offset) if more else None, total=total)
 
     async def list_playlist_track_ids(self, playlist_id: str, cursor: str | None = None) -> Page[str]:
         if cursor:
@@ -241,9 +292,14 @@ class NetEaseProvider:
             "/v1/playlist/detail",
             self._authenticated_payload(id=playlist_id),
         )
-        playlist = result.get("playlist") or {}
-        track_ids = [str(item["id"]) for item in playlist.get("trackIds", []) if item.get("id") is not None]
-        total = int(playlist["trackCount"]) if playlist.get("trackCount") is not None else len(track_ids)
+        _require_collection_success(result)
+        playlist = result.get("playlist")
+        if not isinstance(playlist, dict):
+            raise ProviderTemporarilyUnavailable("Playlist details returned an invalid response.")
+        track_ids = [str(item["id"]) for item in _collection_records(playlist.get("trackIds"))]
+        total = playlist.get("trackCount", len(track_ids))
+        if type(total) is not int or total < 0:
+            raise ProviderTemporarilyUnavailable("Playlist track count is invalid.")
         return Page(items=track_ids, total=total)
 
     async def get_tracks(self, provider_ids: Sequence[str]) -> list[ProviderTrack]:

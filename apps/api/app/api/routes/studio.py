@@ -4,9 +4,9 @@ import json
 from typing import Annotated, Any
 from uuid import UUID
 
-from fastapi import APIRouter, File, Header, HTTPException, Request, Response, UploadFile, status
+from fastapi import APIRouter, File, Header, HTTPException, Query, Request, Response, UploadFile, status
 from fastapi.responses import FileResponse, JSONResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 
 from app.api.dependencies import CurrentUser, DbSession
 from app.api.schemas import (
@@ -35,6 +35,7 @@ from app.services.audio_studio import (
 )
 from app.services.playback import PlaybackService
 from app.services.studio_provider_import import create_provider_audio_asset
+from app.services.studio_retention import delete_job, expires_at, retains_files
 
 router = APIRouter(prefix="/studio", tags=["studio"])
 
@@ -76,9 +77,20 @@ def _artifact_response(artifact: StemArtifact) -> StudioArtifactResponse:
     )
 
 
-def _job_response(db: DbSession, job: StemJob, *, reused: bool = False) -> StudioJobResponse:
-    asset = asset_for_job(db, job)
-    artifacts = artifacts_for_job(db, job.id)
+def _job_response(
+    db: DbSession, job: StemJob, *, reused: bool = False,
+    related: tuple[AudioAsset, list[StemArtifact], list[str]] | None = None,
+) -> StudioJobResponse:
+    if related is None:
+        asset = asset_for_job(db, job)
+        artifacts = artifacts_for_job(db, job.id)
+        source_track_ids = [str(track_id) for track_id in db.scalars(
+            select(StudioTrackJob.track_id)
+            .where(StudioTrackJob.stem_job_id == job.id, StudioTrackJob.user_id == job.user_id)
+            .order_by(StudioTrackJob.created_at.desc())
+        )]
+    else:
+        asset, artifacts, source_track_ids = related
     return StudioJobResponse(
         id=str(job.id),
         status=job.status,  # type: ignore[arg-type]
@@ -93,14 +105,7 @@ def _job_response(db: DbSession, job: StemJob, *, reused: bool = False) -> Studi
         configuration=job.configuration,
         asset=_asset_response(asset),
         artifacts=[_artifact_response(item) for item in artifacts],
-        source_track_ids=[
-            str(track_id)
-            for track_id in db.scalars(
-                select(StudioTrackJob.track_id)
-                .where(StudioTrackJob.stem_job_id == job.id, StudioTrackJob.user_id == job.user_id)
-                .order_by(StudioTrackJob.created_at.desc())
-            )
-        ],
+        source_track_ids=source_track_ids,
         waveform_url=f"/api/v1/studio/jobs/{job.id}/waveform" if artifacts else None,
         cancellable=job.status
         in {
@@ -113,6 +118,8 @@ def _job_response(db: DbSession, job: StemJob, *, reused: bool = False) -> Studi
         created_at=job.created_at,
         started_at=job.started_at,
         completed_at=job.completed_at,
+        retain_files=retains_files(job),
+        expires_at=expires_at(job),
     )
 
 
@@ -122,9 +129,10 @@ async def upload_asset(
     user: CurrentUser,
     file: Annotated[UploadFile, File(description="Local MP3, WAV, FLAC, or M4A/AAC audio")],
     response: Response,
+    retain_files: bool = True,
 ) -> StudioAssetResponse:
     try:
-        asset, reused = await create_audio_asset(db, user, file)
+        asset, reused = await create_audio_asset(db, user, file, retain_files=retain_files)
     except StudioError as error:
         _raise(error)
     if reused:
@@ -140,10 +148,11 @@ def start_job(
     response: Response,
     model: str = "htdemucs_6s",
     track_id: UUID | None = None,
+    retain_files: bool = True,
 ) -> StudioJobResponse:
     try:
         _require_six_stems(model)
-        job, reused = create_stem_job(db, user, asset_id, model, track_id)
+        job, reused = create_stem_job(db, user, asset_id, model, track_id, retain_files=retain_files)
     except StudioError as error:
         _raise(error)
     if reused or job.status != StemJobStatus.QUEUED.value:
@@ -158,6 +167,7 @@ async def start_library_track_job(
     user: CurrentUser,
     response: Response,
     model: str = "htdemucs_6s",
+    retain_files: bool = True,
 ) -> StudioJobResponse:
     """Import playable account audio locally, then queue a normal Studio job."""
     try:
@@ -167,8 +177,10 @@ async def start_library_track_job(
         if track is None:
             raise StudioError(404, "LIBRARY_TRACK_NOT_FOUND", "Track is not in this user's library.")
         resolved = await PlaybackService(db).resolve(track_id, user)
-        asset, _ = await create_provider_audio_asset(db, user, track, resolved.source)
-        job, reused = create_stem_job(db, user, asset.id, model, track_id)
+        asset, _ = await create_provider_audio_asset(
+            db, user, track, resolved.source, retain_files=retain_files,
+        )
+        job, reused = create_stem_job(db, user, asset.id, model, track_id, retain_files=retain_files)
     except StudioError as error:
         _raise(error)
     except PermissionError:
@@ -201,8 +213,37 @@ async def start_library_track_job(
 
 
 @router.get("/jobs", response_model=StudioJobListResponse)
-def jobs(db: DbSession, user: CurrentUser) -> StudioJobListResponse:
-    return StudioJobListResponse(items=[_job_response(db, item) for item in list_user_jobs(db, user.id)])
+def jobs(
+    db: DbSession, user: CurrentUser,
+    limit: int = Query(20, ge=1, le=100), offset: int = Query(0, ge=0, le=2**63 - 101),
+) -> StudioJobListResponse:
+    total = db.scalar(select(func.count()).select_from(StemJob).where(StemJob.user_id == user.id)) or 0
+    page = list_user_jobs(db, user.id, limit=limit, offset=offset)
+    if not page:
+        return StudioJobListResponse(items=[], total=total, offset=offset, limit=limit)
+    job_ids = [item.id for item in page]
+    assets = {asset.id: asset for asset in db.scalars(
+        select(AudioAsset).where(AudioAsset.id.in_({item.audio_asset_id for item in page}))
+    )}
+    artifacts: dict[UUID, list[StemArtifact]] = {identifier: [] for identifier in job_ids}
+    for artifact in db.scalars(select(StemArtifact).where(StemArtifact.stem_job_id.in_(job_ids))):
+        artifacts[artifact.stem_job_id].append(artifact)
+    tracks: dict[UUID, list[str]] = {identifier: [] for identifier in job_ids}
+    for job_id, track_id in db.execute(
+        select(StudioTrackJob.stem_job_id, StudioTrackJob.track_id)
+        .where(StudioTrackJob.stem_job_id.in_(job_ids), StudioTrackJob.user_id == user.id)
+        .order_by(StudioTrackJob.created_at.desc())
+    ):
+        tracks[job_id].append(str(track_id))
+    return StudioJobListResponse(
+        items=[
+            _job_response(
+                db, item, related=(assets[item.audio_asset_id], artifacts[item.id], tracks[item.id]),
+            )
+            for item in page
+        ],
+        total=total, offset=offset, limit=limit,
+    )
 
 
 @router.get("/jobs/{job_id}", response_model=StudioJobResponse)
@@ -219,6 +260,18 @@ def request_cancellation(job_id: UUID, db: DbSession, user: CurrentUser) -> Stud
         return _job_response(db, cancel_job(db, user.id, job_id))
     except StudioError as error:
         _raise(error)
+
+
+@router.delete("/jobs/{job_id}", status_code=204)
+def remove_job(job_id: UUID, db: DbSession, user: CurrentUser) -> Response:
+    try:
+        delete_job(db, user.id, job_id)
+    except StudioError as error:
+        _raise(error)
+    except OSError:
+        db.rollback()
+        _raise(StudioError(503, "CLEANUP_FAILED", "Files could not be removed. Please try again."))
+    return Response(status_code=204)
 
 
 @router.post("/jobs/{job_id}/retry", response_model=StudioJobResponse)

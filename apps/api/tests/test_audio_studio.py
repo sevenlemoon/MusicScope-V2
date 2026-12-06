@@ -21,6 +21,7 @@ from app.domain.models import (
     PlaylistTrack,
     StemArtifact,
     StemJob,
+    StudioTrackJob,
     Track,
     User,
 )
@@ -87,6 +88,43 @@ def test_upload_streams_hashes_and_uses_verified_media(studio_storage: Path) -> 
     assert body["sha256"] == hashlib.sha256(payload).hexdigest()
     assert body["size_bytes"] == len(payload)
     assert not list(studio_storage.rglob("*.upload"))
+
+
+def test_reupload_repairs_a_missing_source_instead_of_reusing_a_broken_asset(studio_storage: Path) -> None:
+    user = create_user()
+    payload = wav_bytes()
+    with TestClient(app) as client:
+        first = upload(client, user, payload).json()
+        source = next(studio_storage.rglob("source.wav"))
+        source.unlink()
+        repaired = upload(client, user, payload)
+        assert repaired.status_code == 200
+        assert repaired.json()["id"] == first["id"]
+        assert list(studio_storage.rglob("source.wav"))
+        assert next(studio_storage.rglob("source.wav")).read_bytes() == payload
+        assert not list(studio_storage.rglob("*.upload"))
+
+
+def test_disk_full_during_upload_returns_recoverable_error_and_cleans_partial(
+    studio_storage: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    user = create_user()
+    original_open = Path.open
+
+    def disk_full(path, *args, **kwargs):
+        if path.suffix == ".upload":
+            raise OSError(28, "No space left on device")
+        return original_open(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "open", disk_full)
+        with TestClient(app) as client:
+            response = upload(client, user, wav_bytes())
+        assert response.status_code == 507
+        assert response.json()["detail"]["code"] == "STORAGE_QUOTA_EXCEEDED"
+    assert not list((studio_storage / "assets").iterdir())
+    with TestClient(app) as client:
+        assert upload(client, user, wav_bytes()).status_code == 201
 
 
 def test_upload_rejects_invalid_and_oversized_content(
@@ -217,11 +255,14 @@ def test_account_song_creates_job_without_upload_and_rejects_other_user(
             track=Track(id=track_id, title="Account song"), source=provider_source(), resolution_ms=1
         )
 
-    async def import_asset(db: Session, user: User, track: Track, source: ProviderPlaybackSource):
+    async def import_asset(
+        db: Session, user: User, track: Track, source: ProviderPlaybackSource, *, retain_files=True,
+    ):
         assert user.id == owner.id and track.id == track_id and source.provider == "netease"
         calls.append("import")
         return await audio_studio.create_audio_asset(
-            db, user, UploadFile(file=io.BytesIO(wav_bytes()), filename="account.wav")
+            db, user, UploadFile(file=io.BytesIO(wav_bytes()), filename="account.wav"),
+            retain_files=retain_files,
         )
 
     monkeypatch.setattr(PlaybackService, "resolve", resolve)
@@ -538,3 +579,193 @@ def test_storage_resolution_rejects_traversal_and_symlink(
     link.symlink_to(outside)
     with pytest.raises(StudioError):
         resolve_storage_key("linked.flac")
+
+
+def _retention_job(client, user, *, keep=False, payload=None):
+    headers = {"X-MusicScope-User-ID": str(user.id)}
+    asset = client.post(
+        f"/api/v1/studio/assets?retain_files={str(keep).lower()}", headers=headers,
+        files={"file": ("source.wav", payload or wav_bytes(), "audio/wav")},
+    ).json()
+    response = client.post(
+        f"/api/v1/studio/assets/{asset['id']}/jobs?retain_files={str(keep).lower()}",
+        headers=headers,
+    )
+    assert response.status_code in (200, 201), response.text
+    return response.json()
+
+
+def _end_retention_job(body, *, hours_ago=25, status="CANCELLED", legacy=False):
+    from datetime import timedelta
+
+    from app.domain.models import utc_now
+    db, generator = database_session()
+    try:
+        job = db.get(StemJob, UUID(body["id"]))
+        job.status = status
+        job.completed_at = utc_now() - timedelta(hours=hours_ago)
+        if legacy:
+            job.configuration = {k: v for k, v in job.configuration.items() if k != "retain_files"}
+        db.commit()
+    finally:
+        generator.close()
+
+
+def _sweep_retention():
+    from app.services.studio_retention import cleanup_expired
+    db, generator = database_session()
+    try:
+        return cleanup_expired(db)
+    finally:
+        generator.close()
+
+
+def test_temporary_and_saved_requests_never_share_result_or_downgrade_saved_job(studio_storage):
+    user = create_user()
+    with TestClient(app) as client:
+        saved = _retention_job(client, user, keep=True)
+        temporary = _retention_job(client, user)
+        assert saved["id"] != temporary["id"]
+        assert saved["asset"]["id"] == temporary["asset"]["id"]
+        assert saved["retain_files"] is True
+        assert temporary["retain_files"] is False
+        assert temporary["expires_at"] is None  # Never expire active processing.
+        assert _retention_job(client, user)["id"] == temporary["id"]
+        assert _retention_job(client, user, keep=True)["retain_files"] is True
+
+
+def test_cleanup_removes_expired_outputs_source_and_database_rows(studio_storage):
+    user = create_user()
+    with TestClient(app) as client:
+        body = _retention_job(client, user)
+    _end_retention_job(body)
+    output = studio_storage / "jobs" / body["id"] / "stems"
+    output.mkdir(parents=True)
+    (output / "vocals.flac").write_bytes(b"test-output")
+    db, generator = database_session()
+    try:
+        track = Track(title="Temporary track")
+        db.add(track)
+        db.flush()
+        db.add(StudioTrackJob(user_id=user.id, track_id=track.id, stem_job_id=UUID(body["id"])))
+        db.add(StemArtifact(
+            stem_job_id=UUID(body["id"]), stem_type="VOCALS",
+            storage_key=f"jobs/{body['id']}/stems/vocals.flac", size_bytes=11,
+            sample_rate=44100, channels=2, sha256="0" * 64,
+        ))
+        db.commit()
+    finally:
+        generator.close()
+    assert _sweep_retention() == 1
+    assert not output.parent.exists()
+    assert not list(studio_storage.rglob("source.wav"))
+    db, generator = database_session()
+    try:
+        assert db.get(StemJob, UUID(body["id"])) is None
+        assert db.get(AudioAsset, UUID(body["asset"]["id"])) is None
+        assert audio_studio.user_storage_bytes(db, user.id) == 0
+        assert db.query(StemArtifact).count() == 0
+        assert db.query(StudioTrackJob).count() == 0
+    finally:
+        generator.close()
+
+
+@pytest.mark.parametrize("kind", ["active", "not_due", "saved", "legacy"])
+def test_cleanup_preserves_active_recent_saved_and_legacy_data(studio_storage, kind):
+    user = create_user()
+    with TestClient(app) as client:
+        body = _retention_job(client, user, keep=kind in {"saved", "legacy"})
+    if kind != "active":
+        _end_retention_job(body, hours_ago=23 if kind == "not_due" else 25, legacy=kind == "legacy")
+    assert _sweep_retention() == 0
+    assert list(studio_storage.rglob("source.wav"))
+
+
+def test_cleanup_keeps_source_shared_with_saved_job(studio_storage):
+    user = create_user()
+    with TestClient(app) as client:
+        temporary = _retention_job(client, user)
+        saved = _retention_job(client, user, keep=True)
+    _end_retention_job(temporary)
+    assert _sweep_retention() == 1
+    db, generator = database_session()
+    try:
+        assert db.get(StemJob, UUID(saved["id"])) is not None
+        assert db.get(AudioAsset, UUID(saved["asset"]["id"])) is not None
+    finally:
+        generator.close()
+    assert list(studio_storage.rglob("source.wav"))
+
+
+def test_manual_cleanup_requires_owner_and_terminal_state(studio_storage):
+    user, other = create_user(), create_user("Other")
+    with TestClient(app) as client:
+        body = _retention_job(client, user)
+        url = f"/api/v1/studio/jobs/{body['id']}"
+        headers = {"X-MusicScope-User-ID": str(user.id)}
+        assert client.delete(url, headers={"X-MusicScope-User-ID": str(other.id)}).status_code == 404
+        assert client.delete(url, headers=headers).status_code == 409
+        assert list(studio_storage.rglob("source.wav"))
+        client.post(url + "/cancel", headers=headers)
+        assert client.delete(url, headers=headers).status_code == 204
+        assert client.get(url, headers=headers).status_code == 404
+        assert not list(studio_storage.rglob("source.wav"))
+
+
+def test_expired_upload_without_job_is_cleaned_but_legacy_upload_is_kept(studio_storage):
+    from datetime import timedelta
+
+    from app.domain.models import utc_now
+    user = create_user()
+    with TestClient(app) as client:
+        temporary = client.post(
+            "/api/v1/studio/assets?retain_files=false",
+            headers={"X-MusicScope-User-ID": str(user.id)},
+            files={"file": ("temp.wav", wav_bytes(), "audio/wav")},
+        ).json()
+        saved = upload(client, user, wav_bytes(0.2)).json()
+    db, generator = database_session()
+    try:
+        for body in (temporary, saved):
+            db.get(AudioAsset, UUID(body["id"])).updated_at = utc_now() - timedelta(hours=25)
+        db.commit()
+    finally:
+        generator.close()
+    _sweep_retention()
+    db, generator = database_session()
+    try:
+        assert db.get(AudioAsset, UUID(temporary["id"])) is None
+        assert db.get(AudioAsset, UUID(saved["id"])) is not None
+    finally:
+        generator.close()
+
+
+def test_cleanup_refuses_symlink_outside_storage_and_retries_after_error(studio_storage, tmp_path):
+    user = create_user()
+    with TestClient(app) as client:
+        body = _retention_job(client, user)
+    _end_retention_job(body)
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    valuable = outside / "keep.flac"
+    valuable.write_bytes(b"keep")
+    jobs = studio_storage / "jobs"
+    jobs.mkdir()
+    link = jobs / body["id"]
+    link.symlink_to(outside, target_is_directory=True)
+    assert _sweep_retention() == 0
+    assert valuable.read_bytes() == b"keep"
+    link.unlink()
+    assert _sweep_retention() == 1
+    assert valuable.exists()
+
+
+def test_reusing_temporary_result_renews_cleanup_deadline(studio_storage):
+    user = create_user()
+    with TestClient(app) as client:
+        body = _retention_job(client, user)
+        _end_retention_job(body)
+        reused = _retention_job(client, user)
+        assert reused["id"] == body["id"]
+        assert reused["expires_at"] is not None
+    assert _sweep_retention() == 0

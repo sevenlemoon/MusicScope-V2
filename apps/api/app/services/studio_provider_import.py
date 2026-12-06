@@ -94,6 +94,7 @@ async def create_provider_audio_asset(
     source: ProviderPlaybackSource,
     *,
     client: httpx.AsyncClient | None = None,
+    retain_files: bool = True,
 ) -> tuple[AudioAsset, bool]:
     if source.duration_ms and source.duration_ms > get_settings().audio_duration_max_seconds * 1000:
         raise StudioError(413, "DURATION_TOO_LONG", "Audio must be 15 minutes or shorter.")
@@ -117,7 +118,7 @@ async def create_provider_audio_asset(
             else:
                 await _download(client, url, temporary, get_settings().audio_upload_max_bytes)
         upload = UploadFile(file=path.open("rb"), filename=f"{track.title}{suffix}")
-        return await create_audio_asset(db, user, upload)
+        return await create_audio_asset(db, user, upload, retain_files=retain_files)
     finally:
         if path is not None:
             path.unlink(missing_ok=True)

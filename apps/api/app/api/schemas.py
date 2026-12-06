@@ -273,6 +273,15 @@ class PlaybackSourceResponse(BaseModel):
     resolution_ms: int
 
 
+class TrackLyricsResponse(BaseModel):
+    track_id: str
+    provider: Literal["netease"] = "netease"
+    kind: Literal["synced", "plain", "instrumental", "none"]
+    original: str = ""
+    translated: str = ""
+    precision: Literal["line", "none"] = "none"
+
+
 class StemEntryResponse(BaseModel):
     status: Literal["ACCOUNT_SONG_SELECTED"]
     message: str
@@ -326,10 +335,15 @@ class StudioJobResponse(BaseModel):
     created_at: datetime
     started_at: datetime | None = None
     completed_at: datetime | None = None
+    retain_files: bool = True
+    expires_at: datetime | None = None
 
 
 class StudioJobListResponse(BaseModel):
     items: list[StudioJobResponse] = Field(default_factory=list)
+    total: int
+    offset: int
+    limit: int
 
 
 class ArtistEnrichmentResponse(BaseModel):
@@ -362,3 +376,10 @@ class HealthResponse(BaseModel):
     service: str
     release: str | None = None
     database: str | None = None
+
+
+class DefaultCollectionResponse(BaseModel):
+    status: Literal["resolved", "no_connection", "missing", "ambiguous"]
+    playlist_id: str | None = None
+    connection_id: str | None = None
+    account_name: str | None = None

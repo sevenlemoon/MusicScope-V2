@@ -1,149 +1,121 @@
-<h1 align="center">MusicScope</h1>
+# MusicScope：本地音乐分轨与混音系统
 
-<p align="center"><strong>听见每一个声部。</strong><br>把喜欢的歌，拆成可以聆听、练习和再创作的六条音轨。</p>
+面向单机使用的毕业设计。用户导入本地音频，或从已连接的网易云资料库选择可播放曲目，由本机 Demucs 模型分离为人声、鼓、贝斯、吉他、钢琴和其他声音，再在浏览器中试听、调整混音，并下载原始 FLAC 声部。试听中的音量、静音、独奏和变速调整不会写入下载文件。
 
-<p align="center">A local-first six-stem music studio. Separate, mix, practice, and export.</p>
+## 核心功能
 
-<p align="center">
-  <a href="https://github.com/sevenlemoon/MusicScope-V2/releases/tag/v0.1.0-beta.1"><img src="https://img.shields.io/badge/preview-v0.1.0--beta.1-d9e6ae" alt="Windows 桌面预览版 v0.1.0-beta.1"></a>
-  <img src="https://img.shields.io/badge/platform-macOS%20%7C%20Windows-182426" alt="平台：macOS 与 Windows">
-  <img src="https://img.shields.io/badge/stems-6-d9e6ae" alt="六轨音频分离">
-</p>
+- 本地上传 MP3、WAV、FLAC、M4A/AAC，限制为 200 MiB、15 分钟。
+- 六声部分离、任务进度、取消、失败重试、分页历史任务和已完成结果复用。
+- 多轨播放、波形定位、逐轨增益、静音、独奏、变速、A–B 循环及 FLAC 下载。
+- 网易云扫码连接，支持资料同步、歌单/收藏专辑浏览、搜索、排序及歌曲播放。
+- 播放器歌词、实时频谱、中英文切换；模型和依赖准备后可进行本地离线分轨。
 
-<p align="center">
-  <a href="#界面预览">界面预览</a> ·
-  <a href="#快速开始">快速开始</a> ·
-  <a href="#使用流程">使用流程</a> ·
-  <a href="#开发与架构">开发与架构</a> ·
-  <a href="https://github.com/sevenlemoon/MusicScope-V2/issues">反馈问题</a>
-</p>
+## 技术与目录
 
-MusicScope 是一款在自己电脑上运行的音乐分轨工作室。导入本地音频，或从网易云资料库选择当前账号可播放的歌曲，即可用 Demucs 分离出 **人声、鼓组、贝斯、吉他、钢琴和其他声音**，在同一个工作台里试听、调节和导出。
+前端使用 Next.js、React、TypeScript 和 Web Audio；后端使用 FastAPI、SQLAlchemy；音频进程使用 PyTorch、Demucs 和 FFmpeg。默认本机启动使用 SQLite，旧 Docker 环境仍支持 PostgreSQL。Windows 桌面外壳使用 Electron。
 
-## 界面预览
+```text
+MusicScope/
+├── README.md                 使用说明与答辩阅读入口
+├── MusicScope.command        macOS 一键启动
+├── MusicScope.cmd            Windows 源码启动
+├── Makefile                  开发与检查命令
+├── apps/
+│   ├── web/
+│   │   ├── app/              页面路由、布局与全局样式
+│   │   ├── components/       资料库、播放器、分轨工作台
+│   │   ├── hooks/            集合查询、歌词、分轨交互
+│   │   └── lib/              API 客户端、接口类型、音频分析
+│   ├── api/
+│   │   ├── app/api/          HTTP 路由、请求与响应结构
+│   │   ├── app/services/     资料同步、身份映射、音频任务
+│   │   ├── app/providers/    网易云来源适配
+│   │   ├── app/domain/       数据表与状态枚举
+│   │   ├── app/core/         配置、数据库、会话加密
+│   │   ├── alembic/          既有数据库升级记录
+│   │   └── tests/            后端回归测试
+│   ├── audio-worker/         独立分轨进程、模型准备与测试
+│   └── desktop/              桌面窗口、进程管理与测试
+├── services/netease-api/     本机网易云连接服务
+├── contracts/openapi.json    API 合约与前端类型生成来源
+├── scripts/                  启动、打包、验收脚本
+└── docker-compose.yml        可选的旧 PostgreSQL 运行环境
+```
 
-以下为 **2026-10-21 本地开发版实机截图**。六轨工作台与播放器均在实际播放时拍摄；截图中的新版布局、歌词和频谱展示尚未全部进入默认分支或 beta.1 发布包。版本与截图来源见 [预览记录](docs/README_SHOWCASE.md)。
+前端测试放在对应组件旁。`compat/` 是安装所需的受限兼容补丁，不是废弃代码。`.venv/`、`node_modules/`、`.next/`、`.tools/` 和日志是本机依赖或生成物，不属于手写业务代码。`毕业论文成果/` 是本地论文材料，不参与应用运行。
 
-![六轨混音工作台：真实波形、播放中频谱、逐轨增益、静音、独奏与 FLAC 导出](docs/screenshots/readme/studio-mixer.jpg)
+## 安装与运行
 
-| 本地音频导入 | 网易云资料库 |
-| :---: | :---: |
-| [![导入 MP3、WAV、FLAC 或 M4A/AAC 音频](docs/screenshots/readme/studio-import.jpg)](docs/screenshots/readme/studio-import.jpg) | [![资料库中的歌曲列表、搜索、排序与分轨入口](docs/screenshots/readme/library.jpg)](docs/screenshots/readme/library.jpg) |
-| 不需要登录，从自己的文件开始 | 从已同步的歌曲进入播放或分轨 |
+### macOS（Apple silicon）
 
-<details>
-<summary>展开查看开发版播放器：封面、歌词阅读与实时频谱</summary>
-
-![开发版沉浸播放器：曲目封面、纯音乐歌词状态、实时 FFT 频谱和播放控制](docs/screenshots/readme/player.jpg)
-
-</details>
-
-## 可以做什么
-
-| 能力 | 使用方式 |
-| --- | --- |
-| **六轨分离** | 使用 Demucs `htdemucs_6s`，分别得到人声、鼓、贝斯、吉他、钢琴与其他声音。 |
-| **两种音源** | 上传自己的音频，或扫码连接网易云，从“我喜欢的音乐”选择可播放曲目。 |
-| **逐轨混音** | 查看各轨时间波形，独立调整增益、静音或独奏，点击波形定位。 |
-| **循环练习** | 以 0.75×、1×、1.25× 速度试听，设置 A–B 循环；新任务在节奏证据充足时提供估算 BPM 与节拍刻度。 |
-| **FLAC 导出** | 下载各声部的 FLAC 文件，供后续练习或在其他音频工具中使用。 |
-| **本机资料库** | 同步喜欢的歌曲、自己创建的歌单与明确收藏的专辑，提供中英文界面。 |
-
-音频分离在本机完成。网易云连接、资料同步与在线音源仍需要网络；模型和依赖需要在首次使用时下载。分离结果可能存在串音或伪影，尤其是吉他与钢琴声部。
-
-## 快速开始
-
-### Windows：下载桌面预览版
-
-**[下载 MusicScope v0.1.0-beta.1](https://github.com/sevenlemoon/MusicScope-V2/releases/tag/v0.1.0-beta.1)**
-
-1. 下载 `MusicScope-0.1.0-beta.1-windows-x64.zip`，完整解压到可写目录。
-2. 打开 `MusicScope.exe`，等待窗口完成首次运行环境准备。
-3. 导入音频，开始六轨分离。模型会在首次分轨时下载。
-
-适用 Windows 10/11 x64，无需手动安装 Node、Python、Docker、WSL2 或数据库，建议预留至少 10 GB 空间。**beta.1 首次启动需要联网准备运行组件，并非全离线安装包。** 当前预览包没有 MusicScope 自有代码签名证书。
-
-桌面版资料保存在 `%APPDATA%/MusicScope/workspace`，更新时请保留该目录；已有源码版或 Docker 资料不会自动迁入。关闭应用会停止它启动的服务，请等待分轨任务结束后退出。详细验证范围见 [发布说明](docs/releases/desktop-0.1.0-beta.1.md)。
-
-### macOS：从源码启动
-
-默认分支的 macOS 启动器适用 **Apple silicon**，需要 Docker Desktop、[uv](https://docs.astral.sh/uv/)、FFmpeg（含 ffprobe）和 Node.js **24.21.0 或更新的 24.x**。先启动 Docker Desktop，再运行：
+准备 Node.js **24.21.0 或更新的 24.x**、[uv](https://docs.astral.sh/uv/)、FFmpeg（含 ffprobe）。已安装 nvm 时可在项目根目录执行：
 
 ```bash
-git clone https://github.com/sevenlemoon/MusicScope-V2.git
-cd MusicScope-V2
 nvm install
 ./MusicScope.command
 ```
 
-`nvm install` 适用于已安装 nvm 的环境；也可以自行准备符合版本要求的 Node.js。之后可直接双击 `MusicScope.command`。
+也可双击 `MusicScope.command`。默认无需 Docker，启动器准备依赖、构建网页并启动服务；浏览器打开 `http://127.0.0.1:3100/studio`。首次安装和模型下载需要网络。
 
-启动器准备依赖、数据库迁移和音频 worker，浏览器会自动打开 **[http://127.0.0.1:3100](http://127.0.0.1:3100)**。首次安装需要联网；后续复用已下载的依赖与模型。默认分支仍使用 Docker/PostgreSQL；开发中的 macOS SQLite 启动器尚未合并。
-
-<details>
-<summary>Windows 源码启动、状态检查与旧资料库</summary>
-
-下载并完整解压源码后，双击 `MusicScope.cmd`。首次启动会准备 Node.js、uv、Python 3.12、FFmpeg/ffprobe、前后端依赖和音频引擎，资料库使用 `storage/library.sqlite3`。等待终端显示 `APPLICATION READY`，浏览器会自动打开。
-
-| 操作 | macOS | Windows PowerShell |
-| --- | --- | --- |
-| 只读检查状态 | `./scripts/dev.sh --status` | `./scripts/dev.ps1 -Status` |
-| 仅准备环境 | `./scripts/dev.sh --setup` | `./scripts/dev.ps1 -Setup` |
-| 启动但不打开浏览器 | `./scripts/dev.sh --no-open` | `./scripts/dev.ps1 -NoOpen` |
-| 使用旧 Docker 资料库 | 默认使用 PostgreSQL | `./MusicScope.cmd -LegacyDocker` |
-
-Windows 源码版 SQLite 与旧 PostgreSQL 资料独立，不会自动迁移或删除旧数据库卷。更新源码时保留 `.env`、`.tools`、`storage` 和数据库卷。下载中断后可重新运行启动器；安装日志位于 `.logs/`。关闭启动终端会停止该窗口启动的服务。
-
-</details>
-
-## 使用流程
-
-1. **选择音源**：导入 MP3、WAV、FLAC、M4A/AAC，或在连接页生成二维码，用网易云官方手机应用扫码确认后同步资料库。本地导入无需账号，文件上限为 **200 MiB / 15 分钟**。
-2. **开始分轨**：提交六轨任务，等待音源准备、模型加载、分离和波形生成。首次任务会额外下载模型；处理耗时取决于音频长度与硬件。
-3. **试听与练习**：播放同步音轨，用独奏听清某个声部，用静音制作练习伴奏；配合变速与 A–B 循环反复练习。
-4. **保存结果**：下载需要的 FLAC 声部。任务结果保存在本机，返回已完成任务无需重新分离。
-
-网易云登录不需要在 MusicScope 输入账号密码，会话保留在本机服务端。曲目是否可导入取决于当前账号能否取得可播放音源；请仅处理自己有权使用的音频。
-
-## 开发与架构
-
-```text
-Next.js / React / TypeScript
-              │
-          FastAPI API
-           ├── SQLAlchemy → SQLite（Windows）/ PostgreSQL（macOS）
-           ├── 网易云连接服务 → 资料同步与可播放音源
-           └── 本地任务队列 → Python audio worker → Demucs / FFmpeg
-                                                    └── FLAC / 波形 / 估算节拍
+```bash
+./MusicScope.command --status   # 只读检查
+./MusicScope.command --setup    # 仅准备环境
+./MusicScope.command --no-open  # 启动但不打开浏览器
 ```
 
-| 目录 | 职责 |
-| --- | --- |
-| `apps/web` | 分轨工作台、资料库、播放器与中英文界面 |
-| `apps/api` | HTTP API、资料同步、任务与音频文件管理 |
-| `apps/audio-worker` | 独立音频环境、模型推理、音轨校验与波形生成 |
-| `apps/desktop` | Windows Electron 桌面外壳 |
-| `services/netease-api` | 仅绑定本机的网易云连接服务 |
-| `contracts` | OpenAPI 合约与前端类型来源 |
+默认资料保存在 `~/Library/Application Support/MusicScope/workspace`。若要打开旧 PostgreSQL 资料，先启动 Docker Desktop，再执行 `./MusicScope.command --legacy-docker`；两套资料不会自动合并。
 
-已配置开发环境后，可运行 `make check` 检查合约、静态分析、测试、数据库、依赖与前端构建；音频 worker 使用独立环境，需另行运行其测试。更多说明见 [架构设计](docs/ARCHITECTURE.md) · [领域模型](docs/DOMAIN_MODEL.md) · [桌面版发布说明](docs/releases/desktop-0.1.0-beta.1.md)。
+分轨前可勾选“长期保留本次原始音频和分轨结果”，默认不勾选。临时任务结束（成功、失败或取消）24 小时后，由运行中的音频进程定期清理；服务停止时顺延至下次启动。重新提交同一临时任务会延长其保留时间。结果页下方的“管理任务文件”提供手动清理按钮，先取消正在处理的任务才能清理。清理范围包括任务的 FLAC 音轨、波形及不再被其他任务使用的临时导入副本，不会删除电脑中的原文件或手动下载的文件。已有任务继续长期保留；未完成任务创建的临时上传也会在 24 小时后回收。
 
-MusicScope 当前面向**单机本地使用**，服务绑定 `127.0.0.1`。`X-MusicScope-User-ID` 用于本地用户选择，不是公网身份验证；共享或远程部署需要另行设计认证、TLS 和访问控制。请勿提交 `.env`、账号会话、个人音频、分轨文件或模型缓存。
+文件清理先记录可恢复的删除意图，再提交数据库变更；若磁盘删除中断，后台会在后续清理时重试。仍被数据库引用的音频不会因重放删除意图而删除。
 
-## 常见问题
+项目目录包含应用依赖和构建产物，但不是完整的可搬运环境：macOS 启动仍使用系统安装的 Node.js、uv、Python 和 FFmpeg；模型默认位于 `~/Library/Caches/MusicScope/models`，用户数据库和音频在上述用户资料目录中。
 
-**必须登录网易云吗？** 不需要。本地文件导入和分轨可独立使用。
+### Windows
 
-**可以完全离线吗？** 依赖与模型准备完成后，本地音频分轨可使用已下载的组件。首次初始化、模型下载与网易云功能需要联网。
+源码运行：双击 `MusicScope.cmd`，由启动器准备 Node、uv、Python 3.12、FFmpeg 和项目依赖，默认资料库为项目内的 `storage/library.sqlite3`。旧 PostgreSQL 用户可使用 `MusicScope.cmd -LegacyDocker`。
 
-**没有独立显卡可以运行吗？** 可以使用 CPU，长音频处理可能较慢。macOS 优先使用 MPS，Windows 检测到可用 CUDA 时使用 CUDA，否则回退 CPU；可在本地 `.env` 中设置 `AUDIO_WORKER_DEVICE=cpu`。
+已打包桌面版：完整解压后打开 `MusicScope.exe`；资料位于 `%APPDATA%/MusicScope/workspace`。首次模型准备仍需网络。
 
-**为什么吉他或钢琴还有其他声音？** 模型分离并不保证完全独立。不同录音、混音与乐器组合会影响效果；BPM 与节拍也属于估算，不是乐谱级转录。
+更新时保留对应资料目录、`.env` 与密钥，否则已有账号会话可能无法解密。只绑定本机地址；本地用户选择接口并非公网认证。
 
-**下载后界面为什么和截图不同？** 截图来自 2026-10-21 的本地开发版，包含尚未发布的界面更新；beta.1 与默认分支以各自实际代码为准。
+### 开发与验证
 
-## 反馈与致谢
+在根目录运行，需有 Node/npm、uv；音频验证还需要 FFmpeg：
 
-欢迎通过 [Issues](https://github.com/sevenlemoon/MusicScope-V2/issues) 反馈问题或建议。请提供操作系统、使用版本、复现步骤和经过脱敏的错误信息；界面问题可附截图，避免上传账号会话或私人音频。
+```bash
+make install                   # 安装 API、网页与网易云服务的开发依赖
+uv sync --project apps/audio-worker --extra dev --locked
+make lint typecheck test       # 静态检查、TS 类型检查、前后端测试
+make worker-check              # 音频进程静态检查与测试
+make contract-check build      # 接口一致性与生产构建
+make sidecar-check web-dependency-check
+npm --prefix apps/desktop run check
+node --test scripts/mac_launcher.test.cjs
+```
 
-音频处理基于 [Demucs](https://github.com/facebookresearch/demucs)、[PyTorch](https://pytorch.org/) 与 [FFmpeg](https://ffmpeg.org/)，网易云连接使用 [NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)。感谢这些项目提供的基础能力；第三方组件与模型遵循各自的许可条款。
+`make check` 还包含 PostgreSQL 数据一致性和 Docker 配置检查，需准备旧 Docker 环境及其数据库。Python 的 `typecheck` 部分是编译检查，并非完整静态类型推断。修改 API 后使用 `make contract-generate` 更新合约与前端类型。
+
+## 答辩时点击页面定位源码（macOS）
+
+双击项目根目录的 `答辩代码定位.command`。启动器会打开 `http://127.0.0.1:3110/studio`，并复用本项目的分轨后端和历史任务。安装了 VS Code 时，页面可直接跳到文件行号。
+
+1. 正常操作页面。老师指出某处时，按 **Option + Shift + I**，把鼠标移到该元素上。
+2. 点击高亮的元素，VS Code 会打开其 JSX 位置。这次点击只用于定位。按住 **Shift** 点击可优先跳到交互代码。页面右下角也会显示行号和可用的跳转按钮。
+3. 回到浏览器后，页面已恢复可操作状态。再次按快捷键可定位下一处，按 **Esc** 可关闭提示。
+
+如果编辑器未打开，可以复制浮层中的路径和行号，回到用 VS Code 打开的项目目录，按 **⌘P** 粘贴跳转。分轨模型和 FastAPI 在独立进程里，追完整链路时可沿事件代码里的请求路径查后端路由。普通演示仍可从 `MusicScope.command` 启动。
+
+## 核心实现与答辩顺序
+
+1. **分轨任务**：`StudioExperience.tsx` → `api/routes/studio.py` → `services/audio_studio.py`。上传、校验音频并将任务写入数据库，浏览器轮询进度。
+2. **音频处理**：`audio-worker/audio_worker/worker.py` 领取任务，调用 Demucs、用 FFmpeg 校验/转换音轨并生成波形；结果路径和状态写回数据库。独立进程避免模型计算阻塞 HTTP 请求。
+3. **混音工作台**：`StudioExperience.tsx` 管理任务加载、操作与历史分页；`StudioMixer.tsx` 用 Web Audio 管理多个声部的播放、增益与循环；`StudioSpectrum.tsx` 展示频谱。模型是第三方能力，项目重点是任务管理和完整交互流程。
+4. **资料库与账号**：`ConnectExperience.tsx`、`CollectionBrowser.tsx` → API → `music_connections.py`、`library_sync.py` → 网易云适配器。通过 `ExternalIdentity` 把来源 ID 映射为本地实体，减少重复记录；会话在服务端加密保存。
+5. **连续播放与歌词**：`PlayerProvider.tsx` 在页面布局层保持播放状态，`PlayerPresentation.tsx` 展示控制界面，歌词 hooks 处理加载和定位。
+
+演示建议：先用短音频完成本地分轨，再展示独奏、静音、循环和下载，最后演示资料库与歌词。提前准备一个完成的任务，避免首次下载拖延答辩。分离效果可能有串音，BPM 是估算；不要把模型效果描述为自己训练的算法，也不要宣称未经测试的音质或性能。
+
+历史推荐、演出功能已退出运行入口，其映射集中在 `app/domain/legacy_models.py`，由 `models.py` 兼容导出。数据表和迁移仍保留，避免破坏旧数据库。Studio 接口类型由 `contracts/openapi.json` 生成，`lib/studio.ts` 只保留页面需要的类型适配与格式化函数。界面功能以当前源码为准，旧发布包可能不同。
+
+第三方基础能力来自 [Demucs](https://github.com/facebookresearch/demucs)、[PyTorch](https://pytorch.org/)、[FFmpeg](https://ffmpeg.org/) 和 [NeteaseCloudMusicApiEnhanced](https://github.com/NeteaseCloudMusicApiEnhanced/api-enhanced)。仅处理自己有权使用的音频；桌面打包脚本保留第三方许可声明生成过程。

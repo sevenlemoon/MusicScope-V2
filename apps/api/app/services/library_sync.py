@@ -1,16 +1,17 @@
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
+from threading import Lock
 from time import perf_counter
-from typing import ClassVar
+from typing import ClassVar, TypeVar
 from uuid import UUID
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.orm import Session
 
 from app.core.config import get_settings
 from app.core.secrets import ProviderSecretCipher
-from app.domain.enums import EntityType, SyncStatus
+from app.domain.enums import ConnectionStatus, EntityType, SyncStatus
 from app.domain.models import (
     Album,
     AlbumArtist,
@@ -34,7 +35,19 @@ from app.providers.netease import NetEaseProvider
 from app.providers.types import ProviderAlbum, ProviderArtist, ProviderPlaylist, ProviderTrack
 from app.services.identity_resolution import bind_external_identity
 from app.services.music_connections import MusicConnectionService
-from app.services.sync_planning import batched, unique_in_order
+
+T = TypeVar("T")
+
+
+def unique_in_order(values: Iterable[str]) -> list[str]:
+    return list(dict.fromkeys(value for value in values if value))
+
+
+def batched(values: Sequence[T], size: int) -> Iterator[Sequence[T]]:
+    if size < 1:
+        raise ValueError("Batch size must be positive")
+    for start in range(0, len(values), size):
+        yield values[start : start + size]
 
 
 @dataclass(frozen=True)
@@ -50,7 +63,19 @@ class SyncResult:
     partial_failures: int
 
 
+class SyncAlreadyRunning(RuntimeError):
+    """A refresh already owns this account in the single API process."""
+
+
+class SyncConnectionChanged(RuntimeError):
+    """The user disconnected the account while remote data was being fetched."""
+
+
 class LibrarySyncService:
+    # The desktop starts one API process. Never hold a database transaction while
+    # waiting for the provider; a short process guard also covers album-only sync.
+    _active: ClassVar[set[UUID]] = set()
+    _active_lock: ClassVar[Lock] = Lock()
     _progress: ClassVar[dict[str, dict[str, object]]] = {}
 
     def __init__(
@@ -136,42 +161,86 @@ class LibrarySyncService:
             self.session.flush()
         return state
 
-    async def sync(self, connection: MusicConnection) -> SyncResult:
-        state = self._sync_state(connection)
-        state.status = SyncStatus.RUNNING.value
-        state.processed_items = 0
-        state.total_items = None
-        state.last_error_code = None
-        state.last_error_message = None
-        state.started_at = utc_now()
-        state.completed_at = None
-        state.checkpoint = {"stage": "playlists", "playlists_processed": 0}
-        self.session.flush()
-        self._publish_progress(connection, state)
+    @classmethod
+    def _claim(cls, connection_id: UUID) -> None:
+        with cls._active_lock:
+            if connection_id in cls._active:
+                raise SyncAlreadyRunning("This account is already synchronizing.")
+            cls._active.add(connection_id)
 
+    @classmethod
+    def _release(cls, connection_id: UUID) -> None:
+        with cls._active_lock:
+            cls._active.discard(connection_id)
+        cls._progress.pop(str(connection_id), None)
+
+    def _connected(self, connection_id: UUID) -> MusicConnection:
+        self.session.expire_all()
+        connection = self.session.scalar(
+            select(MusicConnection).where(MusicConnection.id == connection_id).with_for_update()
+        )
+        if connection is None or connection.status != ConnectionStatus.CONNECTED.value:
+            raise SyncConnectionChanged("The account was disconnected during synchronization.")
+        return connection
+
+    async def sync(self, connection: MusicConnection) -> SyncResult:
+        """Fetch without DB locks, then atomically reconcile the successful snapshot.
+
+        This operation owns its transaction boundaries, including persisted failure
+        state. The caller must not bundle unrelated pending writes into this session.
+        """
+        connection_id = connection.id
+        self._claim(connection_id)
+        try:
+            return await self._sync(connection, connection_id)
+        finally:
+            self._release(connection_id)
+
+    async def _sync(self, connection: MusicConnection, connection_id: UUID) -> SyncResult:
         total_started = perf_counter()
         timings: dict[str, int] = {}
         partial_failures = 0
         try:
             cookie = MusicConnectionService(self.session, cipher=self.cipher).decrypt_session(connection)
             provider = self.provider_factory(cookie)
-            self._prepare_caches()
+            state = self._sync_state(connection)
+            state.status = SyncStatus.RUNNING.value
+            state.processed_items = 0
+            state.total_items = None
+            state.last_error_code = None
+            state.last_error_message = None
+            state.started_at = utc_now()
+            state.completed_at = None
+            state.checkpoint = {"stage": "playlists", "playlists_processed": 0}
+            self._publish_progress(connection, state)
+            self.session.commit()
+            # Use plain values for live progress: accessing expired ORM objects
+            # after commit would silently reopen a transaction during network I/O.
+            progress = self._progress[str(connection_id)]
 
             started = perf_counter()
             playlists: list[ProviderPlaylist] = []
             cursor: str | None = None
-            while True:
+            seen_cursors: set[str] = set()
+            expected_playlists: int | None = None
+            for _ in range(100):
                 page = await provider.list_playlists(cursor)
                 playlists.extend(page.items)
+                if page.total is not None:
+                    expected_playlists = max(expected_playlists or 0, page.total)
                 cursor = page.next_cursor
                 if cursor is None:
                     break
+                if cursor in seen_cursors:
+                    raise ProviderTemporarilyUnavailable("Playlist pagination did not advance.")
+                seen_cursors.add(cursor)
+            else:
+                raise ProviderTemporarilyUnavailable("Playlist pagination exceeded its limit.")
+            playlists = list({item.provider_id: item for item in playlists}.values())
+            playlist_list_complete = expected_playlists is None or len(playlists) >= expected_playlists
+            if not playlist_list_complete:
+                partial_failures += 1
             timings["playlist_retrieval"] = round((perf_counter() - started) * 1000)
-
-            canonical_playlists: dict[str, Playlist] = {}
-            for item in playlists:
-                canonical_playlists[item.provider_id] = self._upsert_playlist(connection, item)
-            self.session.flush()
 
             started = perf_counter()
             track_ids_by_playlist: dict[str, list[str]] = {}
@@ -182,78 +251,95 @@ class LibrarySyncService:
                     page = await provider.list_playlist_track_ids(playlist.provider_id)
                     track_ids_by_playlist[playlist.provider_id] = page.items
                     all_track_ids.extend(page.items)
-                    if page.total is None or len(page.items) >= page.total:
+                    if page.next_cursor is None and (page.total is None or len(page.items) >= page.total):
                         complete_playlists.add(playlist.provider_id)
                     else:
                         partial_failures += 1
-                    state.checkpoint = {
-                        "stage": "track_ids",
-                        "playlists_processed": index,
-                        "playlists_total": len(playlists),
-                        "track_memberships_found": len(all_track_ids),
-                    }
-                    self.session.flush()
-                    self._publish_progress(connection, state)
                 except ProviderAuthenticationExpired:
                     raise
                 except ProviderError:
                     partial_failures += 1
+                progress["checkpoint"] = {
+                    "stage": "track_ids",
+                    "playlists_processed": index,
+                    "playlists_total": len(playlists),
+                    "track_memberships_found": len(all_track_ids),
+                }
             timings["track_id_retrieval"] = round((perf_counter() - started) * 1000)
 
             unique_track_ids = unique_in_order(all_track_ids)
-            state.total_items = len(unique_track_ids)
-            state.checkpoint = {
-                "stage": "song_details",
-                "tracks_processed": 0,
-                "tracks_total": len(unique_track_ids),
+            progress["total_items"] = len(unique_track_ids)
+            progress["checkpoint"] = {
+                "stage": "song_details", "tracks_processed": 0, "tracks_total": len(unique_track_ids),
             }
-            self.session.flush()
-            self._publish_progress(connection, state)
-
             started = perf_counter()
             semaphore = asyncio.Semaphore(self.concurrency)
 
-            async def fetch_batch(batch_number: int, ids: list[str]) -> tuple[int, list[ProviderTrack]]:
+            async def fetch_batch(ids: list[str]) -> list[ProviderTrack]:
                 async with semaphore:
-                    return batch_number, await provider.get_tracks(ids)
+                    return await provider.get_tracks(ids)
 
             tasks = [
-                fetch_batch(number, list(ids))
-                for number, ids in enumerate(batched(unique_track_ids, self.batch_size), start=1)
+                asyncio.create_task(fetch_batch(list(ids)))
+                for ids in batched(unique_track_ids, self.batch_size)
             ]
             provider_tracks: list[ProviderTrack] = []
-            for completed in asyncio.as_completed(tasks):
-                try:
-                    _, tracks = await completed
-                except ProviderAuthenticationExpired:
-                    raise
-                except ProviderError:
-                    partial_failures += 1
-                    continue
-                provider_tracks.extend(tracks)
-                state.processed_items += len(tracks)
-                state.checkpoint = {
-                    "stage": "song_details",
-                    "tracks_processed": state.processed_items,
-                    "tracks_total": len(unique_track_ids),
-                }
-                self.session.flush()
-                self._publish_progress(connection, state)
+            try:
+                for completed in asyncio.as_completed(tasks):
+                    try:
+                        tracks = await completed
+                    except ProviderAuthenticationExpired:
+                        raise
+                    except ProviderError:
+                        partial_failures += 1
+                        continue
+                    provider_tracks.extend(tracks)
+                    progress["processed_items"] = len(provider_tracks)
+                    progress["checkpoint"] = {
+                        "stage": "song_details",
+                        "tracks_processed": len(provider_tracks),
+                        "tracks_total": len(unique_track_ids),
+                    }
+            finally:
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
             timings["song_detail_retrieval"] = round((perf_counter() - started) * 1000)
 
+            collected_started = perf_counter()
+            collected: list[ProviderAlbum] | None = None
+            try:
+                collected = await self._fetch_collected_albums(provider)
+            except ProviderAuthenticationExpired:
+                raise
+            except ProviderError:
+                # An unavailable provider list must not erase a prior snapshot.
+                partial_failures += 1
+            timings["collected_album_retrieval"] = round((perf_counter() - collected_started) * 1000)
+
+            # No await from here to commit: account changes are checked against
+            # current DB state, and all snapshot writes succeed or roll back together.
             started = perf_counter()
+            connection = self._connected(connection_id)
+            state = self._sync_state(connection)
+            self._identity_cache.clear()
+            self._album_artist_cache.clear()
+            self._track_artist_cache.clear()
+            self._prepare_caches()
+            canonical_playlists = {
+                item.provider_id: self._upsert_playlist(connection, item) for item in playlists
+            }
             canonical_tracks: dict[str, Track] = {}
             for index, provider_track in enumerate(provider_tracks, start=1):
                 canonical_tracks[provider_track.provider_id] = self._upsert_track(provider_track)
                 if index % 100 == 0 or index == len(provider_tracks):
-                    state.checkpoint = {
+                    progress["checkpoint"] = {
                         "stage": "database_reconciliation",
                         "tracks_processed": index,
                         "tracks_total": len(provider_tracks),
                     }
-                    self._publish_progress(connection, state)
             self.session.flush()
-
             for provider_playlist_id, provider_track_ids in track_ids_by_playlist.items():
                 playlist = canonical_playlists[provider_playlist_id]
                 resolved_ids = [
@@ -267,21 +353,19 @@ class LibrarySyncService:
                 self._reconcile_playlist(playlist, resolved_ids, complete=is_complete)
                 if not is_complete:
                     partial_failures += 1
-
-            collected_started = perf_counter()
-            try:
-                await self._sync_collected_albums(connection, provider)
-            except ProviderAuthenticationExpired:
-                raise
-            except ProviderError:
-                # An unavailable provider list must not erase a prior saved-album snapshot.
-                partial_failures += 1
-            timings["collected_album_retrieval"] = round((perf_counter() - collected_started) * 1000)
+            if playlist_list_complete:
+                self._reconcile_owned_playlists(connection, {p.id for p in canonical_playlists.values()})
+            if collected is not None:
+                album_ids = {self._upsert_album(album).id for album in collected}
+                self.session.flush()
+                self._reconcile_saved_albums(connection, album_ids)
 
             connection.last_sync_at = utc_now()
             timings["database_reconciliation"] = round((perf_counter() - started) * 1000)
             timings["total"] = round((perf_counter() - total_started) * 1000)
             state.status = SyncStatus.PARTIAL.value if partial_failures else SyncStatus.COMPLETED.value
+            state.processed_items = len(provider_tracks)
+            state.total_items = len(unique_track_ids)
             state.completed_at = utc_now()
             state.checkpoint = {
                 "stage": "complete",
@@ -294,31 +378,40 @@ class LibrarySyncService:
                 "partial_failures": partial_failures,
             }
             self.session.flush()
-            self._publish_progress(connection, state)
-            return self._result(connection, state, timings, partial_failures)
-        except ProviderAuthenticationExpired:
-            connection.status = "EXPIRED"
-            state.status = SyncStatus.SESSION_EXPIRED.value
-            state.completed_at = utc_now()
-            state.last_error_code = "provider_session_expired"
-            state.last_error_message = "Reconnect NetEase Cloud Music to continue synchronization."
-            self.session.flush()
-            self._publish_progress(connection, state, safe_error=state.last_error_message)
-            raise
-        except Exception:
-            connection_id = connection.id
+            result = self._result(connection, state, timings, partial_failures)
+            self.session.commit()
+            return result
+        except (Exception, asyncio.CancelledError) as exc:
             self.session.rollback()
             connection = self.session.get(MusicConnection, connection_id)
-            if connection is None:
-                raise
-            state = self._sync_state(connection)
-            state.status = SyncStatus.FAILED.value
-            state.completed_at = utc_now()
-            state.last_error_code = "sync_failed"
-            state.last_error_message = "Library synchronization failed safely. Existing data was preserved."
-            self.session.flush()
-            self._publish_progress(connection, state, safe_error=state.last_error_message)
+            if connection is not None:
+                state = self._sync_state(connection)
+                expired = isinstance(exc, ProviderAuthenticationExpired)
+                # A delayed provider error must never undo a user's disconnect.
+                if expired:
+                    self.session.execute(
+                        update(MusicConnection).where(
+                            MusicConnection.id == connection_id,
+                            MusicConnection.status == ConnectionStatus.CONNECTED.value,
+                        ).values(status=ConnectionStatus.EXPIRED.value)
+                    )
+                state.status = SyncStatus.SESSION_EXPIRED.value if expired else SyncStatus.FAILED.value
+                state.completed_at = utc_now()
+                state.last_error_code = "provider_session_expired" if expired else "sync_failed"
+                state.last_error_message = (
+                    "Reconnect NetEase Cloud Music to continue synchronization." if expired else
+                    "Library synchronization failed safely. Existing data was preserved."
+                )
+                self.session.commit()
             raise
+
+    def _reconcile_owned_playlists(self, connection: MusicConnection, playlist_ids: set[UUID]) -> None:
+        # Keep canonical playlists, identities and tracks available to historical
+        # studio results; only remove this account's stale library membership.
+        statement = update(Playlist).where(Playlist.owner_connection_id == connection.id)
+        if playlist_ids:
+            statement = statement.where(Playlist.id.not_in(playlist_ids))
+        self.session.execute(statement.values(owner_connection_id=None))
 
     def _upsert_playlist(self, connection: MusicConnection, item: ProviderPlaylist) -> Playlist:
         cache_key = (EntityType.PLAYLIST, item.provider_id)
@@ -364,7 +457,8 @@ class LibrarySyncService:
         if not isinstance(entity, Artist):
             raise RuntimeError("Artist identity resolved to the wrong canonical type.")
         entity.name = item.name
-        entity.artwork_url = item.artwork_url
+        if item.artwork_url:
+            entity.artwork_url = item.artwork_url
         return entity
 
     def _upsert_album(self, item: ProviderAlbum) -> Album:
@@ -417,27 +511,52 @@ class LibrarySyncService:
         for album_id in album_ids - existing:
             self.session.add(SavedAlbum(connection_id=connection.id, album_id=album_id))
 
-    async def _sync_collected_albums(self, connection: MusicConnection, provider: NetEaseProvider) -> int:
+    async def _fetch_collected_albums(self, provider: NetEaseProvider) -> list[ProviderAlbum]:
         collected: list[ProviderAlbum] = []
         cursor = None
+        expected: int | None = None
+        seen_cursors: set[str] = set()
         for _ in range(100):
             page = await provider.list_collected_albums(cursor)
             collected.extend(page.items)
+            if page.total is not None:
+                expected = max(expected or 0, page.total)
             cursor = page.next_cursor
             if cursor is None:
                 break
+            if cursor in seen_cursors:
+                raise ProviderTemporarilyUnavailable("Collected album pagination did not advance.")
+            seen_cursors.add(cursor)
         else:
             raise ProviderTemporarilyUnavailable("Collected album pagination exceeded its limit.")
-        album_ids = {self._upsert_album(album).id for album in collected}
-        self.session.flush()
-        self._reconcile_saved_albums(connection, album_ids)
-        return len(album_ids)
+        collected = list({album.provider_id: album for album in collected}.values())
+        if expected is not None and len(collected) < expected:
+            raise ProviderTemporarilyUnavailable("Collected album list is incomplete.")
+        return collected
 
     async def sync_collected_albums_only(self, connection: MusicConnection) -> int:
-        cookie = MusicConnectionService(self.session, cipher=self.cipher).decrypt_session(connection)
-        provider = self.provider_factory(cookie)
-        self._prepare_caches()
-        return await self._sync_collected_albums(connection, provider)
+        connection_id = connection.id
+        self._claim(connection_id)
+        try:
+            cookie = MusicConnectionService(self.session, cipher=self.cipher).decrypt_session(connection)
+            provider = self.provider_factory(cookie)
+            self.session.commit()
+            collected = await self._fetch_collected_albums(provider)
+            connection = self._connected(connection_id)
+            self._identity_cache.clear()
+            self._album_artist_cache.clear()
+            self._track_artist_cache.clear()
+            self._prepare_caches()
+            album_ids = {self._upsert_album(album).id for album in collected}
+            self.session.flush()
+            self._reconcile_saved_albums(connection, album_ids)
+            self.session.commit()
+            return len(album_ids)
+        except (Exception, asyncio.CancelledError):
+            self.session.rollback()
+            raise
+        finally:
+            self._release(connection_id)
 
     def _upsert_track(self, item: ProviderTrack) -> Track:
         provider_artists = {artist.provider_id: artist for artist in item.artists}

@@ -12,7 +12,6 @@ from app.services.identity_resolution import (
     IdentityResolutionError,
     bind_external_identity,
     resolve_external_identity,
-    resolve_or_create_track,
 )
 
 
@@ -25,22 +24,16 @@ def session() -> Session:
 
 
 def test_provider_id_resolves_to_one_canonical_track(session: Session) -> None:
-    factory_calls = 0
-
-    def factory() -> Track:
-        nonlocal factory_calls
-        factory_calls += 1
-        return Track(title="Canonical track")
-
-    first = resolve_or_create_track(
-        session, provider="provider-a", provider_id="track-42", factory=factory
+    first = Track(title="Canonical track")
+    identity = bind_external_identity(
+        session, provider="provider-a", entity_type=EntityType.TRACK,
+        provider_id="track-42", entity=first,
     )
-    second = resolve_or_create_track(
-        session, provider="provider-a", provider_id="track-42", factory=factory
+    again = bind_external_identity(
+        session, provider="provider-a", entity_type=EntityType.TRACK,
+        provider_id="track-42", entity=first,
     )
-
-    assert first.id == second.id
-    assert factory_calls == 1
+    assert again is identity
     assert session.scalar(select(func.count()).select_from(Track)) == 1
     assert (
         resolve_external_identity(

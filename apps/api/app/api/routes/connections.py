@@ -21,7 +21,7 @@ from app.core.secrets import ProviderSecretCipher, SecretConfigurationError
 from app.domain.enums import ConnectionStatus
 from app.domain.models import MusicConnection, SyncState
 from app.providers.errors import ProviderAuthenticationExpired, ProviderError
-from app.services.library_sync import LibrarySyncService
+from app.services.library_sync import LibrarySyncService, SyncAlreadyRunning, SyncConnectionChanged
 from app.services.music_connections import MusicConnectionService
 
 router = APIRouter(prefix="/music-connections", tags=["music-connections"])
@@ -142,18 +142,20 @@ async def synchronize(connection_id: UUID, db: DbSession) -> SyncResponse:
         raise HTTPException(status_code=409, detail="Reconnect NetEase Cloud Music before syncing.")
     try:
         result = await LibrarySyncService(db).sync(connection)
-        db.commit()
         return SyncResponse(**result.__dict__)
+    except (SyncAlreadyRunning, SyncConnectionChanged) as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderAuthenticationExpired as exc:
-        db.commit()
+        db.rollback()
         raise HTTPException(
             status_code=401, detail="NetEase session expired. Reconnect to continue."
         ) from exc
     except ProviderError as exc:
-        db.commit()
+        db.rollback()
         raise HTTPException(status_code=503, detail="Library synchronization could not complete.") from exc
     except Exception as exc:
-        db.commit()
+        db.rollback()
         raise HTTPException(status_code=503, detail="Library synchronization could not complete.") from exc
 
 
@@ -166,8 +168,10 @@ async def synchronize_saved_albums(connection_id: UUID, db: DbSession) -> SavedA
         raise HTTPException(status_code=409, detail="Reconnect NetEase before syncing saved albums.")
     try:
         count = await LibrarySyncService(db).sync_collected_albums_only(connection)
-        db.commit()
         return SavedAlbumSyncResponse(status="SYNCED", albums=count)
+    except (SyncAlreadyRunning, SyncConnectionChanged) as exc:
+        db.rollback()
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except ProviderAuthenticationExpired as exc:
         db.rollback()
         raise HTTPException(
@@ -191,6 +195,14 @@ def synchronization_state(connection_id: UUID, db: DbSession) -> SyncStateRespon
     )
     if state is None:
         return SyncStateResponse(status="READY", processed_items=0)
+    if state.status == "RUNNING":
+        return SyncStateResponse(
+            status="FAILED",
+            processed_items=state.processed_items,
+            total_items=state.total_items,
+            checkpoint=state.checkpoint,
+            safe_error="Synchronization was interrupted. Retry to refresh your library.",
+        )
     public_status = {
         "PENDING": "READY",
         "RUNNING": "SYNCING",

@@ -11,7 +11,7 @@ from pathlib import Path, PurePosixPath
 from typing import TYPE_CHECKING, Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import delete, func, select
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -118,14 +118,6 @@ def _safe_filename(filename: str | None) -> str:
     return (cleaned.strip() or "audio")[:255]
 
 
-def _sha256_file(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def probe_audio(path: Path) -> AudioProbe:
     if path.is_symlink() or not path.is_file():
         raise StudioError(422, "INVALID_AUDIO", "The uploaded file is not a regular audio file.")
@@ -192,15 +184,17 @@ def user_storage_bytes(db: Session, user_id: UUID) -> int:
     return int(source_bytes) + int(artifact_bytes)
 
 
-async def create_audio_asset(db: Session, user: User, upload: UploadFile) -> tuple[AudioAsset, bool]:
+async def create_audio_asset(
+    db: Session, user: User, upload: UploadFile, *, retain_files: bool = True,
+) -> tuple[AudioAsset, bool]:
     root = storage_root()
     asset_id = uuid4()
     original_dir = root / "assets" / str(asset_id) / "original"
-    original_dir.mkdir(parents=True, exist_ok=False)
     temporary = original_dir / f".{uuid4()}.upload"
     digest = hashlib.sha256()
     total = 0
     try:
+        original_dir.mkdir(parents=True, exist_ok=False)
         with temporary.open("xb") as handle:
             while chunk := await upload.read(1024 * 1024):
                 total += len(chunk)
@@ -220,17 +214,22 @@ async def create_audio_asset(db: Session, user: User, upload: UploadFile) -> tup
         if existing is not None:
             try:
                 resolve_storage_key(existing.storage_key)
-            except StudioError:
-                existing = None
-        if existing is not None:
-            shutil.rmtree(original_dir.parent)
-            return existing, True
-        if user_storage_bytes(db, user.id) + total > get_settings().audio_storage_quota_bytes:
+            except StudioError as error:
+                if error.code != "ARTIFACT_MISSING":
+                    raise
+            else:
+                shutil.rmtree(original_dir.parent)
+                existing.updated_at = utc_now()
+                db.commit()
+                return existing, True
+        replaced_bytes = existing.size_bytes if existing is not None else 0
+        projected_bytes = user_storage_bytes(db, user.id) - replaced_bytes + total
+        if projected_bytes > get_settings().audio_storage_quota_bytes:
             raise StudioError(413, "STORAGE_QUOTA_EXCEEDED", "Studio storage quota would be exceeded.")
         final_path = original_dir / f"source{probe.extension}"
         temporary.replace(final_path)
         storage_key = final_path.relative_to(root).as_posix()
-        asset = AudioAsset(
+        asset = existing if existing is not None else AudioAsset(
             id=asset_id,
             user_id=user.id,
             original_filename=_safe_filename(upload.filename),
@@ -241,8 +240,13 @@ async def create_audio_asset(db: Session, user: User, upload: UploadFile) -> tup
             storage_key=storage_key,
             sha256=checksum,
             duration_ms=probe.duration_ms,
-            metadata_json={"format": probe.format_name, "codec": probe.codec_name},
+            metadata_json={
+                "format": probe.format_name, "codec": probe.codec_name,
+                "retain_files": retain_files,
+            },
         )
+        # Preserve IDs referenced by existing jobs while repairing a lost source.
+        asset.storage_key = storage_key
         db.add(asset)
         try:
             db.commit()
@@ -253,14 +257,19 @@ async def create_audio_asset(db: Session, user: User, upload: UploadFile) -> tup
             )
             if existing is None:
                 raise
+            resolve_storage_key(existing.storage_key)
             shutil.rmtree(original_dir.parent)
             return existing, True
         db.refresh(asset)
-        return asset, False
-    except Exception:
+        return asset, replaced_bytes > 0
+    except Exception as error:
         db.rollback()
         if original_dir.parent.exists():
             shutil.rmtree(original_dir.parent)
+        if isinstance(error, OSError) and error.errno == 28:
+            raise StudioError(
+                507, "STORAGE_QUOTA_EXCEEDED", "There is not enough free disk space.",
+            ) from error
         raise
     finally:
         await upload.close()
@@ -340,19 +349,32 @@ def create_stem_job(
     asset_id: UUID,
     model_name: str = "htdemucs_6s",
     track_id: UUID | None = None,
+    *,
+    retain_files: bool = True,
 ) -> tuple[StemJob, bool]:
     configuration = processing_configuration(model_name)
+    # Serialize job creation/retry/deletion on the shared source (also on SQLite).
+    db.execute(update(AudioAsset).where(AudioAsset.id == asset_id, AudioAsset.user_id == user.id)
+               .values(size_bytes=AudioAsset.size_bytes, updated_at=AudioAsset.updated_at))
     asset = db.scalar(select(AudioAsset).where(AudioAsset.id == asset_id, AudioAsset.user_id == user.id))
     if asset is None:
         raise StudioError(404, "AUDIO_ASSET_NOT_FOUND", "Audio asset not found.")
     if track_id is not None:
         validate_library_track(db, user, track_id)
     fingerprint = processing_fingerprint(asset.sha256, model_name)
+    if not retain_files:
+        # A temporary request must never downgrade a previously saved result.
+        fingerprint = hashlib.sha256(f"{fingerprint}:temporary-v1".encode()).hexdigest()
+    configuration["retain_files"] = retain_files
     existing = db.scalar(
         select(StemJob).where(StemJob.user_id == user.id, StemJob.fingerprint == fingerprint)
     )
     if existing is not None:
         artifacts = list(db.scalars(select(StemArtifact).where(StemArtifact.stem_job_id == existing.id)))
+        if not retain_files:
+            existing.configuration = {
+                **existing.configuration, "last_requested_at": utc_now().isoformat(),
+            }
         if existing.status == StemJobStatus.SUCCEEDED.value and not _artifacts_are_valid(existing, artifacts):
             existing.status = StemJobStatus.FAILED.value
             existing.stage = "FAILED"
@@ -362,6 +384,7 @@ def create_stem_job(
             db.commit()
         if track_id is not None:
             _link_library_track(db, user, existing, track_id)
+        db.commit()
         return existing, True
     job = StemJob(
         user_id=user.id,
@@ -401,12 +424,14 @@ def user_job(db: Session, user_id: UUID, job_id: UUID) -> StemJob:
     return job
 
 
-def list_user_jobs(db: Session, user_id: UUID) -> list[StemJob]:
+def list_user_jobs(db: Session, user_id: UUID, *, limit: int = 20, offset: int = 0) -> list[StemJob]:
     return list(
         db.scalars(
             select(StemJob)
             .where(StemJob.user_id == user_id)
             .order_by(StemJob.created_at.desc(), StemJob.id.desc())
+            .offset(offset)
+            .limit(limit)
         )
     )
 
@@ -434,6 +459,12 @@ def cancel_job(db: Session, user_id: UUID, job_id: UUID) -> StemJob:
 
 def retry_job(db: Session, user_id: UUID, job_id: UUID) -> StemJob:
     job = user_job(db, user_id, job_id)
+    db.execute(update(AudioAsset).where(AudioAsset.id == job.audio_asset_id)
+               .values(size_bytes=AudioAsset.size_bytes, updated_at=AudioAsset.updated_at))
+    job = db.scalar(select(StemJob).where(StemJob.id == job_id, StemJob.user_id == user_id)
+                    .execution_options(populate_existing=True))
+    if job is None:
+        raise StudioError(404, "STEM_JOB_NOT_FOUND", "Studio job not found.")
     if job.status not in {StemJobStatus.FAILED.value, StemJobStatus.CANCELLED.value}:
         raise StudioError(409, "JOB_NOT_RETRYABLE", "Only failed or cancelled jobs can be retried.")
     db.execute(delete(StemArtifact).where(StemArtifact.stem_job_id == job.id))

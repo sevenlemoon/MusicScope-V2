@@ -11,6 +11,7 @@ from app.api.schemas import (
     ArtistEnrichmentResponse,
     ArtistItem,
     ArtistPage,
+    DefaultCollectionResponse,
     EntityReference,
     LibraryCounts,
     LibrarySearchResponse,
@@ -51,6 +52,7 @@ from app.services.library_queries import (
 from app.services.library_scope import (
     LibraryScope,
     album_ids_for_scope,
+    default_liked_collection,
     lead_artist_ids_for_scope,
     playlist_ids_for_scope,
     track_ids_for_scope,
@@ -117,6 +119,36 @@ def _search_select(entity_type: str, model: object, column: object, query: str) 
         .select_from(model)
         .where(normalized.like(f"%{escaped}%", escape="\\"))
     )
+
+
+def _album_artists(
+    db: Session, album_ids: list[UUID], scope: LibraryScope
+) -> dict[UUID, list[EntityReference]]:
+    artists_by_album: dict[UUID, list[EntityReference]] = {album_id: [] for album_id in album_ids}
+    if album_ids:
+        if scope == "personal":
+            album_artists = (
+                select(AlbumArtist.album_id, Artist.id, Artist.name)
+                .join(Artist, Artist.id == AlbumArtist.artist_id)
+                .where(AlbumArtist.album_id.in_(album_ids))
+                .order_by(AlbumArtist.album_id, AlbumArtist.position)
+            )
+        else:
+            album_artists = (
+                select(Track.album_id, Artist.id, Artist.name)
+                .join(TrackArtist, TrackArtist.track_id == Track.id)
+                .join(Artist, Artist.id == TrackArtist.artist_id)
+                .where(
+                    Track.album_id.in_(album_ids),
+                    Track.id.in_(track_ids_for_scope(db, scope)),
+                    TrackArtist.position == 0,
+                )
+                .distinct()
+                .order_by(Track.album_id, Artist.name)
+            )
+        for album_id, artist_id, artist_name in db.execute(album_artists):
+            artists_by_album[album_id].append(EntityReference(id=str(artist_id), name=artist_name))
+    return artists_by_album
 
 
 @router.get("/search", response_model=LibrarySearchResponse)
@@ -200,30 +232,7 @@ def search_library(
     album_models = {
         item.id: item for item in db.scalars(select(Album).where(Album.id.in_(ids_by_type["album"])))
     }
-    artists_by_album: dict[UUID, list[EntityReference]] = {album_id: [] for album_id in ids_by_type["album"]}
-    if ids_by_type["album"]:
-        if scope == "personal":
-            album_artists = (
-                select(AlbumArtist.album_id, Artist.id, Artist.name)
-                .join(Artist, Artist.id == AlbumArtist.artist_id)
-                .where(AlbumArtist.album_id.in_(ids_by_type["album"]))
-                .order_by(AlbumArtist.album_id, AlbumArtist.position)
-            )
-        else:
-            album_artists = (
-                select(Track.album_id, Artist.id, Artist.name)
-                .join(TrackArtist, TrackArtist.track_id == Track.id)
-                .join(Artist, Artist.id == TrackArtist.artist_id)
-                .where(
-                    Track.album_id.in_(ids_by_type["album"]),
-                    Track.id.in_(track_ids_for_scope(db, scope)),
-                    TrackArtist.position == 0,
-                )
-                .distinct()
-                .order_by(Track.album_id, Artist.name)
-            )
-        for album_id, artist_id, artist_name in db.execute(album_artists):
-            artists_by_album[album_id].append(EntityReference(id=str(artist_id), name=artist_name))
+    artists_by_album = _album_artists(db, ids_by_type["album"], scope)
     playlist_models = {
         item.id: item for item in db.scalars(select(Playlist).where(Playlist.id.in_(ids_by_type["playlist"])))
     }
@@ -340,31 +349,7 @@ def albums(
     rows = list(
         db.scalars(statement.order_by(*sort_clauses(Album.title, Album.id, sort)).offset(offset).limit(limit))
     )
-    artists_by_album: dict[object, list[EntityReference]] = {row.id: [] for row in rows}
-    if rows:
-        if scope == "personal":
-            artist_statement = (
-                select(AlbumArtist.album_id, Artist.id, Artist.name)
-                .join(Artist, Artist.id == AlbumArtist.artist_id)
-                .where(AlbumArtist.album_id.in_([row.id for row in rows]))
-                .order_by(AlbumArtist.album_id, AlbumArtist.position)
-            )
-        else:
-            artist_statement = (
-                select(Track.album_id, Artist.id, Artist.name)
-                .join(TrackArtist, TrackArtist.track_id == Track.id)
-                .join(Artist, Artist.id == TrackArtist.artist_id)
-                .where(
-                    Track.album_id.in_([row.id for row in rows]),
-                    Track.id.in_(track_ids_for_scope(db, scope)),
-                    TrackArtist.position == 0,
-                )
-                .distinct()
-                .order_by(Track.album_id, Artist.name)
-            )
-        artist_rows = db.execute(artist_statement)
-        for album_id, artist_id, artist_name in artist_rows:
-            artists_by_album[album_id].append(EntityReference(id=str(artist_id), name=artist_name))
+    artists_by_album = _album_artists(db, [row.id for row in rows], scope)
     return AlbumPage(
         items=[
             AlbumItem(
@@ -468,3 +453,8 @@ async def enrich_artist_artwork(db: DbSession) -> ArtistEnrichmentResponse:
     except ProviderError as exc:
         db.rollback()
         raise HTTPException(status_code=503, detail="Artist enrichment is temporarily unavailable.") from exc
+
+
+@router.get("/default-collection", response_model=DefaultCollectionResponse)
+def default_collection(db: DbSession) -> DefaultCollectionResponse:
+    return default_liked_collection(db)

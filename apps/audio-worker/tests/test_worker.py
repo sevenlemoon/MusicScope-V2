@@ -18,6 +18,46 @@ from audio_worker import worker
 from audio_worker.beat_analysis import SAMPLE_RATE, estimate_beat_grid
 
 
+def test_database_failure_terminates_the_owned_separator(monkeypatch, tmp_path):
+    engine, db, user, asset = make_database()
+    job = make_job(db, user, asset)
+    processes = []
+    original_popen = subprocess.Popen
+
+    def capture_process(*args, **kwargs):
+        process = original_popen(*args, **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(worker.subprocess, "Popen", capture_process)
+    monkeypatch.setattr(db, "expire_all", lambda: (_ for _ in ()).throw(RuntimeError("database unavailable")))
+    try:
+        with pytest.raises(RuntimeError, match="database unavailable"):
+            worker._run_owned_process(db, job, [sys.executable, "-c", "import time; time.sleep(60)"],
+                                      tmp_path / "separator.log", 120)
+        assert processes[0].poll() is not None
+        assert worker.ACTIVE_PROCESS is None
+    finally:
+        for process in processes:
+            worker._terminate_process_group(process)
+        db.close()
+        engine.dispose()
+
+
+def test_separator_keeps_windows_runtime_paths_without_secrets(monkeypatch, tmp_path):
+    for key in ("SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA"):
+        monkeypatch.setenv(key, f"test-{key}")
+    monkeypatch.setenv("SECRET_ENCRYPTION_KEY", "must-not-leak")
+    monkeypatch.setenv("DATABASE_URL", "must-not-leak")
+    monkeypatch.setenv("PYTHONPATH", "must-not-inherit")
+    environment = worker.separator_environment(tmp_path)
+    assert environment["SystemRoot"] == "test-SystemRoot"
+    assert environment["TEMP"] == "test-TEMP"
+    assert environment["PYTHONNOUSERSITE"] == "1"
+    assert environment["TORCH_HOME"] == str(tmp_path / "torch")
+    assert not {"SECRET_ENCRYPTION_KEY", "DATABASE_URL", "PYTHONPATH"} & environment.keys()
+
+
 def make_database() -> tuple[object, Session, User, AudioAsset]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     Base.metadata.create_all(engine)
@@ -277,6 +317,55 @@ def test_failure_mapping_persists_only_safe_public_error(monkeypatch: pytest.Mon
         assert refreshed.safe_error_message == "Separation was cancelled."
         assert "/private/path" not in refreshed.safe_error_message
         assert refreshed.diagnostic_error == {"summary": "/private/path"}
+    finally:
+        db.close()
+        engine.dispose()
+
+
+def test_worker_cleans_expired_temporary_jobs_when_restarted_idle(monkeypatch, tmp_path):
+    from app.services import audio_studio
+
+    engine, db, user, asset = make_database()
+    expired = make_job(
+        db, user, asset, status="CANCELLED", configuration={"retain_files": False},
+        completed_at=utc_now() - timedelta(hours=25),
+    )
+    expired_id = expired.id
+    db.close()
+    monkeypatch.setattr(audio_studio, "storage_root", lambda: tmp_path)
+    monkeypatch.setattr(worker, "get_engine", lambda: engine)
+    monkeypatch.setattr(worker, "_acquire_worker_lock", lambda: engine.connect())
+    monkeypatch.setattr(worker, "STOP_REQUESTED", False)
+    try:
+        assert worker.run(once=True) == 0
+        with Session(engine) as check:
+            assert check.get(StemJob, expired_id) is None
+    finally:
+        engine.dispose()
+
+
+def test_quick_restart_recovers_recent_jobs_only_after_acquiring_exclusive_lock(monkeypatch):
+    engine, db, user, asset = make_database()
+    try:
+        recent = make_job(
+            db, user, asset, status="RUNNING", stage="SEPARATING",
+            heartbeat_at=utc_now(), worker_run_id=uuid4(),
+        )
+        monkeypatch.setattr(worker, "_cleanup_job_tmp", lambda _job_id: None)
+        assert worker.recover_stale_jobs(db) == []
+        monkeypatch.setattr(worker, "get_engine", lambda: engine)
+        monkeypatch.setattr(worker, "_acquire_worker_lock", lambda: None)
+        assert worker.run(once=True) == 0
+        db.refresh(recent)
+        assert recent.status == "RUNNING"
+        monkeypatch.setattr(worker, "_acquire_worker_lock", lambda: SimpleNamespace(close=lambda: None))
+        monkeypatch.setattr(worker, "cleanup_expired", lambda _db: None)
+        monkeypatch.setattr(worker, "STOP_REQUESTED", False)
+        assert worker.run(once=True) == 0
+        db.refresh(recent)
+        assert recent.status == "FAILED"
+        assert recent.safe_error_code == "WORKER_INTERRUPTED"
+        assert recent.worker_run_id is None and recent.heartbeat_at is None
     finally:
         db.close()
         engine.dispose()

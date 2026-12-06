@@ -140,6 +140,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/default-collection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Default Collection */
+        get: operations["default_collection_api_v1_library_default_collection_get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/playlists": {
         parameters: {
             query?: never;
@@ -458,7 +475,8 @@ export interface paths {
         get: operations["job_detail_api_v1_studio_jobs__job_id__get"];
         put?: never;
         post?: never;
-        delete?: never;
+        /** Remove Job */
+        delete: operations["remove_job_api_v1_studio_jobs__job_id__delete"];
         options?: never;
         head?: never;
         patch?: never;
@@ -544,6 +562,23 @@ export interface paths {
         };
         /** Track Detail */
         get: operations["track_detail_api_v1_tracks__track_id__get"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tracks/{track_id}/lyrics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Track Lyrics */
+        get: operations["track_lyrics_api_v1_tracks__track_id__lyrics_get"];
         put?: never;
         post?: never;
         delete?: never;
@@ -800,6 +835,20 @@ export interface components {
             provider_user_id?: string | null;
             /** Status */
             status: string;
+        };
+        /** DefaultCollectionResponse */
+        DefaultCollectionResponse: {
+            /** Account Name */
+            account_name?: string | null;
+            /** Connection Id */
+            connection_id?: string | null;
+            /** Playlist Id */
+            playlist_id?: string | null;
+            /**
+             * Status
+             * @enum {string}
+             */
+            status: "resolved" | "no_connection" | "missing" | "ambiguous";
         };
         /** EntityReference */
         EntityReference: {
@@ -1197,6 +1246,12 @@ export interface components {
         StudioJobListResponse: {
             /** Items */
             items?: components["schemas"]["StudioJobResponse"][];
+            /** Limit */
+            limit: number;
+            /** Offset */
+            offset: number;
+            /** Total */
+            total: number;
         };
         /** StudioJobResponse */
         StudioJobResponse: {
@@ -1225,12 +1280,19 @@ export interface components {
             demucs_version?: string | null;
             /** Device */
             device?: string | null;
+            /** Expires At */
+            expires_at?: string | null;
             /** Id */
             id: string;
             /** Model Name */
             model_name: string;
             /** Model Version */
             model_version?: string | null;
+            /**
+             * Retain Files
+             * @default true
+             */
+            retain_files: boolean;
             /**
              * Retryable
              * @default false
@@ -1339,6 +1401,38 @@ export interface components {
             /** Title */
             title: string;
         };
+        /** TrackLyricsResponse */
+        TrackLyricsResponse: {
+            /**
+             * Kind
+             * @enum {string}
+             */
+            kind: "synced" | "plain" | "instrumental" | "none";
+            /**
+             * Original
+             * @default
+             */
+            original: string;
+            /**
+             * Precision
+             * @default none
+             * @enum {string}
+             */
+            precision: "line" | "none";
+            /**
+             * Provider
+             * @default netease
+             * @constant
+             */
+            provider: "netease";
+            /** Track Id */
+            track_id: string;
+            /**
+             * Translated
+             * @default
+             */
+            translated: string;
+        };
         /** TrackPage */
         TrackPage: {
             /** Group */
@@ -1432,6 +1526,7 @@ export interface operations {
                 limit?: number;
                 sort?: "asc" | "desc";
                 scope?: "liked" | "personal" | "all";
+                q?: string | null;
             };
             header?: never;
             path: {
@@ -1652,6 +1747,26 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ArtistEnrichmentResponse"];
+                };
+            };
+        };
+    };
+    default_collection_api_v1_library_default_collection_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DefaultCollectionResponse"];
                 };
             };
         };
@@ -2048,6 +2163,7 @@ export interface operations {
                 limit?: number;
                 sort?: "original" | "asc" | "desc";
                 scope?: "liked" | "personal" | "all";
+                q?: string | null;
             };
             header?: never;
             path: {
@@ -2135,7 +2251,9 @@ export interface operations {
     };
     upload_asset_api_v1_studio_assets_post: {
         parameters: {
-            query?: never;
+            query?: {
+                retain_files?: boolean;
+            };
             header?: {
                 "x-musicscope-user-id"?: string | null;
             };
@@ -2173,6 +2291,7 @@ export interface operations {
             query?: {
                 model?: string;
                 track_id?: string | null;
+                retain_files?: boolean;
             };
             header?: {
                 "x-musicscope-user-id"?: string | null;
@@ -2206,7 +2325,10 @@ export interface operations {
     };
     jobs_api_v1_studio_jobs_get: {
         parameters: {
-            query?: never;
+            query?: {
+                limit?: number;
+                offset?: number;
+            };
             header?: {
                 "x-musicscope-user-id"?: string | null;
             };
@@ -2256,6 +2378,37 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["StudioJobResponse"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    remove_job_api_v1_studio_jobs__job_id__delete: {
+        parameters: {
+            query?: never;
+            header?: {
+                "x-musicscope-user-id"?: string | null;
+            };
+            path: {
+                job_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {
@@ -2373,6 +2526,7 @@ export interface operations {
         parameters: {
             query?: {
                 model?: string;
+                retain_files?: boolean;
             };
             header?: {
                 "x-musicscope-user-id"?: string | null;
@@ -2424,6 +2578,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["TrackDetail"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    track_lyrics_api_v1_tracks__track_id__lyrics_get: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                track_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TrackLyricsResponse"];
                 };
             };
             /** @description Validation Error */

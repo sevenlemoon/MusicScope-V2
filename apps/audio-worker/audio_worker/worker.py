@@ -34,6 +34,7 @@ from app.services.audio_studio import (  # noqa: E402
     storage_root,
     user_storage_bytes,
 )
+from app.services.studio_retention import cleanup_expired  # noqa: E402
 from sqlalchemy import delete, select, text  # noqa: E402
 from sqlalchemy.orm import Session  # noqa: E402
 
@@ -86,16 +87,18 @@ def _health(path: Path | None, state: str, job_id: UUID | None = None) -> None:
     temporary.replace(path)
 
 
-def recover_stale_jobs(db: Session) -> list[UUID]:
+def recover_stale_jobs(db: Session, *, exclusive_startup: bool = False) -> list[UUID]:
+    # Only the owner of the process-wide worker lock may bypass the age check.
+    # A fresh heartbeat belongs to the previous process after a quick restart.
     cutoff = utc_now() - timedelta(seconds=get_settings().audio_worker_stale_seconds)
-    jobs = list(
-        db.scalars(
-            select(StemJob).where(
-                StemJob.status.in_([StemJobStatus.PREPARING.value, StemJobStatus.RUNNING.value]),
-                (StemJob.heartbeat_at.is_(None)) | (StemJob.heartbeat_at < cutoff),
-            )
-        )
+    statement = select(StemJob).where(
+        StemJob.status.in_([StemJobStatus.PREPARING.value, StemJobStatus.RUNNING.value]),
     )
+    if not exclusive_startup:
+        statement = statement.where(
+            (StemJob.heartbeat_at.is_(None)) | (StemJob.heartbeat_at < cutoff),
+        )
+    jobs = list(db.scalars(statement))
     now = utc_now()
     for job in jobs:
         job.status = StemJobStatus.FAILED.value
@@ -182,6 +185,19 @@ def _worker_cache() -> Path:
     return cache.resolve()
 
 
+def separator_environment(cache: Path) -> dict[str, str]:
+    # Windows subprocesses need native runtime/temp paths too. Deliberately do
+    # not inherit account keys, database credentials or arbitrary PYTHONPATH.
+    allowed = ("PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA", "APPDATA")
+    environment = {key: os.environ[key] for key in allowed if key in os.environ}
+    environment.update({
+        "HOME": str(Path.home()), "LANG": os.environ.get("LANG", "en_US.UTF-8"),
+        "PYTHONUTF8": "1", "PYTHONNOUSERSITE": "1", "PYTHONDONTWRITEBYTECODE": "1",
+        "HF_HOME": str(cache / "huggingface"), "TORCH_HOME": str(cache / "torch"),
+    })
+    return environment
+
+
 def _sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -262,10 +278,17 @@ def _run_owned_process(
     except FileNotFoundError as exc:
         raise WorkerFailure("MODEL_UNAVAILABLE", "A required audio tool is unavailable.") from exc
     finally:
-        ACTIVE_PROCESS = None
+        # Database/heartbeat failures must not orphan a running Demucs/FFmpeg child.
+        try:
+            if ACTIVE_PROCESS is not None:
+                _terminate_process_group(ACTIVE_PROCESS)
+        finally:
+            ACTIVE_PROCESS = None
     diagnostic = log_path.read_text(encoding="utf-8", errors="replace")[-8000:]
     if return_code != 0:
         lowered = diagnostic.casefold()
+        if "no space left" in lowered or "not enough disk space" in lowered or "errno 28" in lowered:
+            raise WorkerFailure("STORAGE_QUOTA_EXCEEDED", "There is not enough free disk space.", diagnostic)
         if "out of memory" in lowered or "mps backend out of memory" in lowered:
             raise WorkerFailure("OUT_OF_MEMORY", "Audio separation ran out of memory.", diagnostic)
         if "download" in lowered or "model" in lowered and "not found" in lowered:
@@ -503,19 +526,24 @@ def process_job(db: Session, job: StemJob) -> None:
         log_path = run_dir / "demucs.log"
         set_stage(db, job, StemJobStatus.RUNNING, "LOADING_MODEL")
         model_cache = _worker_cache()
-        environment = {
-            "PATH": os.environ.get("PATH", ""),
-            "HOME": str(Path.home()),
-            "LANG": os.environ.get("LANG", "en_US.UTF-8"),
-            "HF_HOME": str(model_cache / "huggingface"),
-            "TORCH_HOME": str(model_cache / "torch"),
-        }
+        environment = separator_environment(model_cache)
+        phase_started = time.monotonic()
+        # Model connectivity and retries get their own deadline, not the CPU
+        # inference budget. The compute subprocess only loads verified local files.
+        _run_owned_process(
+            db, job,
+            [sys.executable, "-m", "audio_worker.prepare_model", job.model_name, str(model_cache)],
+            run_dir / "model-prepare.log", timeout_seconds=900, environment=environment,
+        )
+        timings["model_preparation_seconds"] = round(time.monotonic() - phase_started, 3)
         command = [
             sys.executable,
             "-m",
             "demucs",
             "-n",
             job.model_name,
+            "--repo",
+            str(model_cache / "demucs-local"),
             "-d",
             device,
             "--segment",
@@ -633,9 +661,13 @@ def run(*, once: bool = False, health_file: Path | None = None) -> int:
         return 0 if once else 2
     try:
         with Session(get_engine(), expire_on_commit=False) as db:
-            recover_stale_jobs(db)
+            recover_stale_jobs(db, exclusive_startup=True)
+            next_cleanup = 0.0
             while not STOP_REQUESTED:
                 _health(health_file, "idle")
+                if time.monotonic() >= next_cleanup:
+                    cleanup_expired(db)
+                    next_cleanup = time.monotonic() + 60
                 job = claim_next_job(db, run_id)
                 if job is None:
                     if once:

@@ -4,7 +4,7 @@ from collections.abc import Sequence
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy import case, func, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.api.schemas import AlphabetGroup, EntityReference, TrackItem
@@ -72,7 +72,9 @@ def display_group(value: str) -> str:
 
 def offset_from_cursor(cursor: str | None) -> int:
     try:
-        return max(0, int(cursor or 0))
+        offset = int(cursor or 0)
+        # SQLite/PostgreSQL use signed 64-bit offsets. Leave room for page arithmetic.
+        return offset if 0 <= offset <= 2**63 - 101 else 0
     except ValueError:
         return 0
 
@@ -127,3 +129,18 @@ def track_items(
         )
         for track in tracks
     ]
+
+
+def apply_track_search(statement: Any, query: str | None) -> Any:
+    """Filter members before count/pagination; EXISTS keeps multi-artist songs unique."""
+    if not query or not query.strip():
+        return statement
+    escaped = query.strip().lower().replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+    pattern = f"%{escaped}%"
+    artists = select(TrackArtist.track_id).join(Artist, Artist.id == TrackArtist.artist_id).where(
+        TrackArtist.track_id == Track.id, func.lower(Artist.name).like(pattern, escape="\\")
+    ).exists()
+    album = select(Album.id).where(
+        Album.id == Track.album_id, func.lower(Album.title).like(pattern, escape="\\")
+    ).exists()
+    return statement.where(or_(func.lower(Track.title).like(pattern, escape="\\"), artists, album))

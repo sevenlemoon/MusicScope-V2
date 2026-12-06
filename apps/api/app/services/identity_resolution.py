@@ -1,6 +1,3 @@
-from collections.abc import Callable
-from typing import TypeVar
-
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -9,7 +6,6 @@ from app.domain.models import Album, Artist, ExternalIdentity, Playlist, Track
 
 CanonicalEntity = Album | Artist | Playlist | Track
 CanonicalModel = type[Album] | type[Artist] | type[Playlist] | type[Track]
-TEntity = TypeVar("TEntity", Album, Artist, Playlist, Track)
 
 ENTITY_MODELS: dict[EntityType, CanonicalModel] = {
     EntityType.ALBUM: Album,
@@ -96,34 +92,3 @@ def bind_external_identity(
     session.add(identity)
     session.flush()
     return identity
-
-
-def resolve_or_create_track(
-    session: Session,
-    *,
-    provider: str,
-    provider_id: str,
-    factory: Callable[[], Track],
-) -> Track:
-    existing = resolve_external_identity(
-        session,
-        provider=provider,
-        entity_type=EntityType.TRACK,
-        provider_id=provider_id,
-    )
-    if existing is not None:
-        if not isinstance(existing, Track):
-            raise IdentityResolutionError("Track identity resolved to the wrong canonical type.")
-        return existing
-
-    track = factory()
-    session.add(track)
-    session.flush()
-    bind_external_identity(
-        session,
-        provider=provider,
-        entity_type=EntityType.TRACK,
-        provider_id=provider_id,
-        entity=track,
-    )
-    return track

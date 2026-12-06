@@ -9,9 +9,13 @@ from app.providers.errors import (
     ProviderNotConfigured,
     ProviderTemporarilyUnavailable,
 )
-from app.providers.netease import NetEaseProvider, is_retryable_status, normalize_artwork_url
-from app.services.connection_state import netease_qr_code_to_state, transition_connection_state
-from app.services.sync_planning import batched, unique_in_order
+from app.providers.netease import (
+    NetEaseProvider,
+    is_retryable_status,
+    netease_qr_code_to_state,
+    normalize_artwork_url,
+)
+from app.services.library_sync import batched, unique_in_order
 
 
 def test_netease_qr_codes_map_to_domain_states() -> None:
@@ -19,11 +23,6 @@ def test_netease_qr_codes_map_to_domain_states() -> None:
     assert netease_qr_code_to_state(802) is ConnectionStatus.WAITING_CONFIRM
     assert netease_qr_code_to_state(803) is ConnectionStatus.CONNECTED
     assert netease_qr_code_to_state(800) is ConnectionStatus.EXPIRED
-
-
-def test_invalid_connection_transition_is_rejected() -> None:
-    with pytest.raises(ValueError):
-        transition_connection_state(ConnectionStatus.IDLE, ConnectionStatus.CONNECTED)
 
 
 def test_netease_adapter_requires_loopback_sidecar() -> None:
@@ -100,6 +99,73 @@ def test_collected_album_list_uses_explicit_provider_collection_and_paginates() 
 
     provider._post.return_value = {"code": 200, "count": 2, "data": [{"id": 302, "name": "Two"}]}
     assert asyncio.run(provider.list_collected_albums("1")).next_cursor is None
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 500, "playlist": [], "more": False},
+    {"code": 200, "more": False},
+    {"code": 200, "playlist": None, "more": False},
+    {"code": 200, "playlist": [], "more": True},
+    {"code": 200, "playlist": []},
+    {"playlist": [], "more": False},
+    {"code": 200, "playlist": [{"name": "Missing ID"}], "more": False},
+    {"code": 200, "playlist": [{"id": 1, "creator": "invalid"}], "more": False},
+])
+def test_playlist_snapshot_rejects_failures_and_incomplete_pages(payload):
+    provider = NetEaseProvider(session_cookie="test-session")
+    provider.get_profile = AsyncMock(return_value={"provider_user_id": "u1"})
+    provider._post = AsyncMock(return_value=payload)
+    with pytest.raises(ProviderTemporarilyUnavailable):
+        asyncio.run(provider.list_playlists())
+
+
+def test_playlist_snapshot_accepts_explicit_empty_and_advances_valid_pages():
+    provider = NetEaseProvider(session_cookie="test-session")
+    provider.get_profile = AsyncMock(return_value={"provider_user_id": "u1"})
+    provider._post = AsyncMock(return_value={"code": 200, "playlist": [], "more": False})
+    assert asyncio.run(provider.list_playlists()).items == []
+    provider._post.return_value = {"code": 200, "playlist": [{"id": 1}], "more": True}
+    page = asyncio.run(provider.list_playlists("4"))
+    assert page.next_cursor == "5" and page.items[0].provider_id == "1"
+
+
+@pytest.mark.parametrize("method,payload", [
+    ("list_playlists", {"code": "301"}),
+    ("list_collected_albums", {"code": 301}),
+    ("list_playlist_track_ids", {"code": 401}),
+])
+def test_collection_business_auth_failure_is_not_an_empty_snapshot(method, payload):
+    provider = NetEaseProvider(session_cookie="test-session")
+    provider.get_profile = AsyncMock(return_value={"provider_user_id": "u1"})
+    provider._post = AsyncMock(return_value=payload)
+    with pytest.raises(ProviderAuthenticationExpired):
+        asyncio.run(getattr(provider, method)("1"))
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 200},
+    {"code": 200, "playlist": {}},
+    {"code": 200, "playlist": {"trackIds": [{"notId": 1}]}},
+    {"code": 500, "playlist": {"trackIds": [], "trackCount": 0}},
+])
+def test_playlist_details_reject_missing_or_invalid_track_membership(payload):
+    provider = NetEaseProvider(session_cookie="test-session")
+    provider._post = AsyncMock(return_value=payload)
+    with pytest.raises(ProviderTemporarilyUnavailable):
+        asyncio.run(provider.list_playlist_track_ids("1"))
+
+
+@pytest.mark.parametrize("payload", [
+    {"code": 200, "data": [], "hasMore": True},
+    {"code": 200, "data": [{"name": "Missing ID"}], "count": 1},
+    {"code": 200, "data": []},
+    {"code": 200, "data": [], "count": -1},
+])
+def test_collected_album_snapshot_rejects_incomplete_metadata(payload):
+    provider = NetEaseProvider(session_cookie="test-session")
+    provider._post = AsyncMock(return_value=payload)
+    with pytest.raises(ProviderTemporarilyUnavailable):
+        asyncio.run(provider.list_collected_albums())
 
 
 def test_read_only_discovery_mapping_preserves_provider_metadata_and_multi_artist_ids() -> None:
